@@ -1,12 +1,12 @@
-# EPOCH — Transactional Action & Rollback Proxy for AI Agents ("ACID for Agents")
+# Recourse — Transactional Action & Rollback Proxy for AI Agents ("ACID for Agents")
 
-> **Single Source of Truth:** This document defines the architecture, repository layout, protocol specifications, database schema, cryptographic guarantees, security invariants, and design constitution for **EPOCH**.
+> **Single Source of Truth:** This document defines the architecture, repository layout, protocol specifications, database schema, cryptographic guarantees, security invariants, and design constitution for **Recourse**.
 
 ---
 
 ## 1. Product Thesis & Core Architecture
 
-EPOCH sits between autonomous AI agents (Claude Code, Cursor, LangGraph, custom tool-calling agents) and real-world MCP servers, REST APIs, and PostgreSQL databases. It separates probabilistic reasoning from deterministic execution across four enforced lanes:
+Recourse sits between autonomous AI agents (Claude Code, Cursor, LangGraph, custom tool-calling agents) and real-world MCP servers, REST APIs, and PostgreSQL databases. It separates probabilistic reasoning from deterministic execution across four enforced lanes:
 
 | Lane | Name | Execution Behavior | Side-Effect Guarantee |
 | :--- | :--- | :--- | :--- |
@@ -22,15 +22,15 @@ Every committed, staged, blocked, unresolved, or rolled-back action writes to a 
 ## 2. Monorepo Structure
 
 ```text
-epoch/
+recourse/
 ├── BLUEPRINT.md                  # Canonical architecture & spec
 ├── Cargo.toml                    # Rust workspace manifest (Edition 2024, MSRV 1.88+)
-├── epoch.toml                    # Policy rules, blast-radius caps & declarative compensators
+├── recourse.toml                 # Policy rules, blast-radius caps & declarative compensators
 ├── crates/
-│   ├── epoch-core/               # Policy parser, lane classifier, Ed25519 receipt chain, SHA-256 canonical hashing, concurrency guard
-│   ├── epoch-store/              # SQLite WAL journal (sqlx), migrations, runs/tx/staging/receipt/snapshot queries
-│   ├── epoch-compensator/        # LIFO rollback engine, SQL row-snapshot undo, declarative MCP undo, L2 staging executor
-│   └── epoch-proxy/              # Binary CLI (`epoch`): stdio + Streamable HTTP MCP proxy, Admin REST/SSE API + Demo Upstream
+│   ├── recourse-core/            # Policy parser, lane classifier, Ed25519 receipt chain, SHA-256 canonical hashing, concurrency guard
+│   ├── recourse-store/           # SQLite WAL journal (sqlx), migrations, runs/tx/staging/receipt/snapshot queries
+│   ├── recourse-compensator/     # LIFO rollback engine, SQL row-snapshot undo, declarative MCP undo, L2 staging executor
+│   └── recourse-proxy/           # Binary CLI (`recourse`): stdio + Streamable HTTP MCP proxy, Admin REST/SSE API + Demo Upstream
 ├── apps/
 │   └── web/                      # Next.js 16.5 (App Router, TypeScript strict, Tailwind v4) — Landing + Live Sandbox + Control Plane
 └── scripts/
@@ -49,7 +49,7 @@ epoch/
 
 ---
 
-## 4. Database Schema (SQLite WAL — `crates/epoch-store/migrations/`)
+## 4. Database Schema (SQLite WAL — `crates/recourse-store/migrations/`)
 
 1. **`runs`**
    - `id TEXT PRIMARY KEY`
@@ -112,11 +112,11 @@ epoch/
 1. **Canonical JSON Hashing (`SHA-256`):**
    - All JSON objects have keys sorted lexicographically recursively prior to serialization (`canonical_json`).
    - `payload_hash` = lowercase hex `SHA-256` of the canonical JSON payload representing the transaction record (`tx_id`, `run_id`, `seq_no`, `idempotency_key`, `tool_name`, `lane`, `status`, `request_json`, `before_snapshot_json`, `after_result_json`, `resource_key`, `resource_etag`, `compensator_json`).
-   - `policy_hash` = lowercase hex `SHA-256` of the canonical JSON representation of the active `epoch.toml` policy configuration.
+   - `policy_hash` = lowercase hex `SHA-256` of the canonical JSON representation of the active `recourse.toml` policy configuration.
 2. **Hash Chaining:**
    - Genesis `prev_hash` (`seq_no == 1` or first receipt in run) = `"0000000000000000000000000000000000000000000000000000000000000000"` (64 zero hex characters).
    - For subsequent receipts `i > 0`: `receipt[i].prev_hash == receipt[i - 1].chain_hash` (where `chain_hash = SHA-256(prev_hash || ":" || payload_hash || ":" || policy_hash || ":" || seq_no)`), or equivalently `receipt[i].prev_hash == receipt[i - 1].payload_hash`? Wait: chaining via `receipt_hash = SHA-256(signing_message)` binds `prev_hash`, `payload_hash`, `policy_hash`, `tx_id`, `run_id`, `seq_no` into the next `prev_hash`, preventing any splicing or field tampering. Specifically:
-     - **Signing Message (UTF-8 bytes):** `epoch-v1:{run_id}:{tx_id}:{seq_no}:{policy_hash}:{prev_hash}:{payload_hash}`
+     - **Signing Message (UTF-8 bytes):** `recourse-v1:{run_id}:{tx_id}:{seq_no}:{policy_hash}:{prev_hash}:{payload_hash}`
      - **Signature:** `Ed25519` signature over the Signing Message bytes, encoded as lowercase hex (64 bytes -> 128 hex chars).
      - **Linkage:** `receipt[i].prev_hash == SHA-256(signing_message(receipt[i - 1]))` (lowercase hex).
      - Both Rust (`ed25519-dalek`) and Browser WebCrypto (`crypto.subtle.verify("Ed25519", ...)` + `crypto.subtle.digest("SHA-256", ...)`) execute the exact same algorithm independently.
@@ -132,7 +132,7 @@ epoch/
    - L0 reads record `resource_key -> etag_hash` in `read_snapshots`.
    - Before an L1 write executes, `ConcurrencyGuard` checks whether the resource's live ETag still matches the run's recorded `read_snapshot` ETag; stale writes are rejected before mutating state.
    - Before executing a LIFO rollback on any L1 transaction, a live state check compares current ETag vs `resource_etag` (`after_etag`). If modified externally (e.g., human edit), rollback halts cleanly with status `CONFLICT` and exposes the before/current diff unless explicitly overridden (`--force`).
-5. **Independent Verification:** `epoch verify <run_id>` in CLI and WebCrypto `Ed25519` verification in the Control Plane both validate the complete payload hash, hash-chain linkage, and signatures from genesis.
+5. **Independent Verification:** `recourse verify <run_id>` in CLI and WebCrypto `Ed25519` verification in the Control Plane both validate the complete payload hash, hash-chain linkage, and signatures from genesis.
 
 ---
 

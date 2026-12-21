@@ -1,0 +1,1372 @@
+use crate::demo::DemoUpstream;
+use async_trait::async_trait;
+use recourse_compensator::{
+    CompensatorEngine, CompensatorError, RollbackReport, StagingDecisionResult, UpstreamCallResult,
+    UpstreamDispatchError, UpstreamDispatcher,
+};
+use recourse_core::{
+    BlockCode, ConcurrencyError, ConcurrencyGuard, Lane, LaneClassifier, LaneDecision,
+    ReceiptEngine, RecourseConfig, RunStatus, TxStatus,
+};
+use recourse_store::{FinalizeTx, NewPendingTx, RecourseStore, StoreError, TransactionRecord};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum ProxyError {
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("compensator error: {0}")]
+    Compensator(#[from] CompensatorError),
+    #[error("demo upstream not enabled")]
+    DemoDisabled,
+    #[error("demo upstream error: {0}")]
+    Demo(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyEvent {
+    pub kind: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    pub payload: Value,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct McpHeaders {
+    pub protocol_version: Option<String>,
+    pub mcp_method: Option<String>,
+    pub mcp_name: Option<String>,
+    pub run_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub delegator_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpHttpResponse {
+    pub status_code: u16,
+    pub protocol_version: String,
+    pub mcp_method: Option<String>,
+    pub mcp_name: Option<String>,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCallInput {
+    pub run_id: String,
+    pub agent_id: String,
+    pub delegator_id: String,
+    pub idempotency_key: String,
+    pub tool_name: String,
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecutionOutcome {
+    pub run_id: String,
+    pub tx: TransactionRecord,
+    pub receipt_id: String,
+    pub receipt_signature: String,
+    pub result_payload: Value,
+    pub is_error: bool,
+    pub rpc_error_code: Option<i64>,
+    pub rpc_error_message: Option<String>,
+    pub input_required: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DemoScenario {
+    Standard,
+    HumanConflict,
+    RaceCondition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoTriggerResponse {
+    pub scenario: DemoScenario,
+    pub run_id: String,
+    pub rollback: Option<RollbackReport>,
+}
+
+/// Dispatches upstream MCP tool calls either to the built-in `DemoUpstream` (when enabled
+/// and matched) or to external HTTP JSON-RPC 2.0 MCP servers via `reqwest`.
+#[derive(Clone)]
+pub struct HttpAndDemoDispatcher {
+    config: RecourseConfig,
+    demo: Option<DemoUpstream>,
+    http: reqwest::Client,
+    timeout: Duration,
+}
+
+impl HttpAndDemoDispatcher {
+    pub fn new(config: RecourseConfig, demo: Option<DemoUpstream>, timeout: Duration) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            config,
+            demo,
+            http,
+            timeout,
+        }
+    }
+
+    fn demo_service_for(&self, upstream: &str) -> Option<&'static str> {
+        let cfg = self.config.upstreams.get(upstream)?;
+        if cfg.endpoint.contains("/demo-upstream/postgres") || upstream == "postgres" {
+            return Some("postgres");
+        }
+        if cfg.endpoint.contains("/demo-upstream/tickets") || upstream == "tickets" {
+            return Some("tickets");
+        }
+        if cfg.endpoint.contains("/demo-upstream/stripe") || upstream == "stripe" {
+            return Some("stripe");
+        }
+        None
+    }
+
+    async fn call_http_jsonrpc(
+        &self,
+        upstream: &str,
+        tool: &str,
+        args: &Value,
+        idempotency_key: &str,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        let cfg = self.config.upstreams.get(upstream).ok_or_else(|| {
+            UpstreamDispatchError::Transport(format!("unknown upstream `{upstream}`"))
+        })?;
+
+        let rpc_body = json!({
+            "jsonrpc": "2.0",
+            "id": idempotency_key,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": args,
+                "_meta": {
+                    "idempotency_key": idempotency_key
+                }
+            }
+        });
+
+        let mut req = self
+            .http
+            .post(&cfg.endpoint)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Method", "tools/call")
+            .header("Mcp-Name", tool)
+            .header("Idempotency-Key", idempotency_key)
+            .json(&rpc_body);
+
+        // Attach upstream credential from env var at request time; never store or log its value.
+        if let Some(env_name) = &cfg.auth_header_env
+            && let Ok(token) = std::env::var(env_name)
+            && !token.is_empty()
+        {
+            req = req.bearer_auth(token);
+        }
+
+        let resp = tokio::time::timeout(self.timeout, req.send())
+            .await
+            .map_err(|_| {
+                UpstreamDispatchError::Timeout(format!(
+                    "upstream `{upstream}` exceeded {}ms timeout",
+                    self.timeout.as_millis()
+                ))
+            })?
+            .map_err(|e| {
+                if e.is_timeout() {
+                    UpstreamDispatchError::Timeout(format!(
+                        "upstream `{upstream}` request timed out: {e}"
+                    ))
+                } else {
+                    UpstreamDispatchError::Transport(format!(
+                        "upstream `{upstream}` transport failure: {e}"
+                    ))
+                }
+            })?;
+
+        let status = resp.status();
+        let payload: Value = resp.json().await.map_err(|e| {
+            UpstreamDispatchError::Transport(format!("invalid JSON from `{upstream}`: {e}"))
+        })?;
+
+        if !status.is_success() {
+            return Err(UpstreamDispatchError::Rejected(format!(
+                "upstream `{upstream}` HTTP {status}: {payload}"
+            )));
+        }
+
+        if let Some(err) = payload.get("error") {
+            return Err(UpstreamDispatchError::Rejected(err.to_string()));
+        }
+
+        let result_body = payload.get("result").cloned().unwrap_or(payload);
+        let etag = result_body
+            .get("etag")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| Some(ConcurrencyGuard::compute_etag(&result_body)));
+
+        Ok(UpstreamCallResult {
+            body: result_body,
+            etag,
+        })
+    }
+}
+
+#[async_trait]
+impl UpstreamDispatcher for HttpAndDemoDispatcher {
+    async fn call_tool(
+        &self,
+        upstream: &str,
+        tool: &str,
+        args: &Value,
+        idempotency_key: &str,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        if let Some(demo) = &self.demo
+            && let Some(service) = self.demo_service_for(upstream)
+            && self
+                .config
+                .upstreams
+                .get(upstream)
+                .is_some_and(|u| u.endpoint.contains("/demo-upstream/"))
+        {
+            return demo.execute_tool(service, tool, args).await;
+        }
+        self.call_http_jsonrpc(upstream, tool, args, idempotency_key)
+            .await
+    }
+
+    async fn fetch_snapshot(
+        &self,
+        upstream: &str,
+        snapshot_tool: &str,
+        snapshot_args: &Value,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        let key = format!("snap:{}", Uuid::new_v4().simple());
+        self.call_tool(upstream, snapshot_tool, snapshot_args, &key)
+            .await
+    }
+}
+
+#[derive(Clone)]
+pub struct ProxyEngine {
+    pub config: RecourseConfig,
+    pub classifier: LaneClassifier,
+    pub store: RecourseStore,
+    pub receipt_engine: ReceiptEngine,
+    pub compensator: CompensatorEngine,
+    pub dispatcher: Arc<dyn UpstreamDispatcher>,
+    pub demo: Option<DemoUpstream>,
+    pub events_tx: broadcast::Sender<ProxyEvent>,
+}
+
+impl ProxyEngine {
+    pub fn new(
+        config: RecourseConfig,
+        store: RecourseStore,
+        receipt_engine: ReceiptEngine,
+        demo: Option<DemoUpstream>,
+    ) -> Self {
+        let classifier = LaneClassifier::new(config.clone());
+        let dispatcher: Arc<dyn UpstreamDispatcher> = Arc::new(HttpAndDemoDispatcher::new(
+            config.clone(),
+            demo.clone(),
+            Duration::from_secs(10),
+        ));
+        Self::with_dispatcher(config, store, receipt_engine, demo, dispatcher, classifier)
+    }
+
+    pub fn with_dispatcher(
+        config: RecourseConfig,
+        store: RecourseStore,
+        receipt_engine: ReceiptEngine,
+        demo: Option<DemoUpstream>,
+        dispatcher: Arc<dyn UpstreamDispatcher>,
+        classifier: LaneClassifier,
+    ) -> Self {
+        let compensator =
+            CompensatorEngine::new(store.clone(), classifier.clone(), receipt_engine.clone());
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            config,
+            classifier,
+            store,
+            receipt_engine,
+            compensator,
+            dispatcher,
+            demo,
+            events_tx,
+        }
+    }
+
+    pub fn policy_hash(&self) -> &str {
+        self.classifier.policy_hash()
+    }
+
+    fn emit_event(&self, kind: &str, run_id: &str, tx_id: Option<&str>, payload: Value) {
+        let _ = self.events_tx.send(ProxyEvent {
+            kind: kind.to_string(),
+            run_id: run_id.to_string(),
+            tx_id: tx_id.map(ToString::to_string),
+            payload,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+
+    pub async fn handle_mcp_jsonrpc(&self, headers: McpHeaders, req: Value) -> McpHttpResponse {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or(headers.mcp_method.clone())
+            .unwrap_or_default();
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let negotiated_version = match headers.protocol_version.as_deref() {
+            Some("2025-11-25") => "2025-11-25".to_string(),
+            _ => "2026-07-28".to_string(),
+        };
+
+        match method.as_str() {
+            "initialize" => {
+                let client_ver = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2026-07-28");
+                let ver = if client_ver == "2025-11-25" {
+                    "2025-11-25"
+                } else {
+                    "2026-07-28"
+                };
+                McpHttpResponse {
+                    status_code: 200,
+                    protocol_version: ver.to_string(),
+                    mcp_method: Some("initialize".to_string()),
+                    mcp_name: None,
+                    body: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": ver,
+                            "capabilities": {
+                                "tools": { "listChanged": false }
+                            },
+                            "serverInfo": {
+                                "name": "recourse-proxy",
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
+                        }
+                    }),
+                }
+            }
+            "ping" => McpHttpResponse {
+                status_code: 200,
+                protocol_version: negotiated_version,
+                mcp_method: Some("ping".to_string()),
+                mcp_name: None,
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                }),
+            },
+            "tools/list" => {
+                let tools: Vec<Value> = self
+                    .config
+                    .rules
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "name": r.tool,
+                            "description": r.description.clone().unwrap_or_else(|| format!("Routed via Recourse lane {}", r.lane)),
+                            "inputSchema": {
+                                "type": "object",
+                                "additionalProperties": true
+                            },
+                            "annotations": {
+                                "recourseLane": r.lane.as_str(),
+                                "upstream": r.upstream,
+                            }
+                        })
+                    })
+                    .collect();
+                McpHttpResponse {
+                    status_code: 200,
+                    protocol_version: negotiated_version,
+                    mcp_method: Some("tools/list".to_string()),
+                    mcp_name: None,
+                    body: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": tools }
+                    }),
+                }
+            }
+            "tools/call" => {
+                let tool_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or(headers.mcp_name.clone())
+                    .unwrap_or_default();
+
+                if tool_name.is_empty() {
+                    return McpHttpResponse {
+                        status_code: 400,
+                        protocol_version: negotiated_version,
+                        mcp_method: Some("tools/call".to_string()),
+                        mcp_name: None,
+                        body: json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "missing tool `name`" }
+                        }),
+                    };
+                }
+
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let meta = params.get("_meta").cloned().unwrap_or_else(|| json!({}));
+
+                let run_id = meta
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or(headers.run_id)
+                    .unwrap_or_else(|| {
+                        format!("run_{}", &Uuid::new_v4().simple().to_string()[..8])
+                    });
+                let agent_id = meta
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or(headers.agent_id)
+                    .unwrap_or_else(|| "mcp-client".to_string());
+                let delegator_id = meta
+                    .get("delegator_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or(headers.delegator_id)
+                    .unwrap_or_else(|| "operator".to_string());
+                let idempotency_key = meta
+                    .get("idempotency_key")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        format!("idem_{}", &Uuid::new_v4().simple().to_string()[..12])
+                    });
+
+                match self
+                    .execute_tool_call(ToolCallInput {
+                        run_id,
+                        agent_id,
+                        delegator_id,
+                        idempotency_key,
+                        tool_name: tool_name.clone(),
+                        args,
+                    })
+                    .await
+                {
+                    Ok(outcome) => {
+                        let body = if let Some(err_code) = outcome.rpc_error_code {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": err_code,
+                                    "message": outcome.rpc_error_message.unwrap_or_else(|| "Recourse rejected call".to_string()),
+                                    "data": outcome.result_payload,
+                                }
+                            })
+                        } else if outcome.input_required {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": outcome.result_payload,
+                            })
+                        } else {
+                            let text = serde_json::to_string(&outcome.result_payload)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "structuredContent": outcome.result_payload,
+                                    "isError": outcome.is_error,
+                                    "_meta": {
+                                        "recourse": {
+                                            "run_id": outcome.run_id,
+                                            "tx_id": outcome.tx.id,
+                                            "seq_no": outcome.tx.seq_no,
+                                            "lane": outcome.tx.lane.as_str(),
+                                            "status": outcome.tx.status.as_str(),
+                                            "receipt_id": outcome.receipt_id,
+                                            "resource_etag": outcome.tx.resource_etag,
+                                        }
+                                    }
+                                }
+                            })
+                        };
+                        McpHttpResponse {
+                            status_code: 200,
+                            protocol_version: negotiated_version,
+                            mcp_method: Some("tools/call".to_string()),
+                            mcp_name: Some(tool_name),
+                            body,
+                        }
+                    }
+                    Err(err) => McpHttpResponse {
+                        status_code: 500,
+                        protocol_version: negotiated_version,
+                        mcp_method: Some("tools/call".to_string()),
+                        mcp_name: Some(tool_name),
+                        body: json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32603, "message": err.to_string() }
+                        }),
+                    },
+                }
+            }
+            _ => McpHttpResponse {
+                status_code: 400,
+                protocol_version: negotiated_version,
+                mcp_method: if method.is_empty() {
+                    None
+                } else {
+                    Some(method.clone())
+                },
+                mcp_name: None,
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("unsupported method `{method}`") }
+                }),
+            },
+        }
+    }
+
+    pub async fn execute_tool_call(
+        &self,
+        input: ToolCallInput,
+    ) -> Result<ToolExecutionOutcome, ProxyError> {
+        let start = Instant::now();
+        let run = self
+            .store
+            .ensure_run(&input.run_id, &input.agent_id, &input.delegator_id)
+            .await?;
+
+        let identical_calls = self
+            .store
+            .count_identical_calls(&run.id, &input.tool_name, &input.args)
+            .await?;
+
+        let decision = self.classifier.classify(
+            &input.tool_name,
+            &input.args,
+            run.blast_writes_count.max(0) as u64,
+            run.blast_spend_cents.max(0) as u64,
+            identical_calls,
+        );
+
+        let (lane, resource_key) = match &decision {
+            LaneDecision::AllowL0 { resource_key, .. } => (Lane::L0, resource_key.clone()),
+            LaneDecision::AllowL1 { resource_key, .. } => (Lane::L1, resource_key.clone()),
+            LaneDecision::StageL2 { resource_key, .. } => (Lane::L2, resource_key.clone()),
+            LaneDecision::BlockL3 { resource_key, .. } => (Lane::L3, resource_key.clone()),
+        };
+
+        // Non-negotiable invariant: write PENDING to SQLite WAL *before* executing any upstream call.
+        let pending = self
+            .store
+            .begin_pending_transaction(NewPendingTx {
+                run_id: run.id.clone(),
+                idempotency_key: input.idempotency_key.clone(),
+                tool_name: input.tool_name.clone(),
+                lane,
+                request_json: input.args.clone(),
+                resource_key: resource_key.clone(),
+            })
+            .await?;
+
+        let outcome = match decision {
+            LaneDecision::AllowL0 {
+                upstream,
+                resource_key,
+            } => {
+                self.handle_l0(pending, &upstream, resource_key, start)
+                    .await?
+            }
+            LaneDecision::AllowL1 {
+                upstream,
+                resource_key,
+                require_fresh_read,
+                spend_cents,
+                compensator,
+            } => {
+                self.handle_l1(
+                    pending,
+                    &upstream,
+                    resource_key,
+                    require_fresh_read,
+                    spend_cents,
+                    compensator,
+                    start,
+                )
+                .await?
+            }
+            LaneDecision::StageL2 {
+                upstream,
+                resource_key,
+                spend_cents,
+                reason,
+            } => {
+                self.handle_l2_stage(
+                    pending,
+                    &upstream,
+                    resource_key,
+                    spend_cents,
+                    &reason,
+                    start,
+                )
+                .await?
+            }
+            LaneDecision::BlockL3 {
+                resource_key,
+                code,
+                reason,
+                ..
+            } => {
+                self.handle_l3_block(pending, resource_key, code, &reason, start)
+                    .await?
+            }
+        };
+
+        self.emit_event(
+            "tx_recorded",
+            &outcome.run_id,
+            Some(&outcome.tx.id),
+            json!({
+                "seq_no": outcome.tx.seq_no,
+                "tool_name": outcome.tx.tool_name,
+                "lane": outcome.tx.lane.as_str(),
+                "status": outcome.tx.status.as_str(),
+            }),
+        );
+
+        Ok(outcome)
+    }
+
+    async fn handle_l0(
+        &self,
+        pending: TransactionRecord,
+        upstream: &str,
+        resource_key: Option<String>,
+        start: Instant,
+    ) -> Result<ToolExecutionOutcome, ProxyError> {
+        match self
+            .dispatcher
+            .call_tool(
+                upstream,
+                &pending.tool_name,
+                &pending.request_json,
+                &pending.idempotency_key,
+            )
+            .await
+        {
+            Ok(res) => {
+                let etag = res.etag.clone().unwrap_or_else(|| {
+                    let target = res.body.get("row").unwrap_or(&res.body);
+                    ConcurrencyGuard::compute_etag(target)
+                });
+                if let Some(ref rk) = resource_key {
+                    self.store
+                        .record_read_snapshot(&pending.run_id, rk, &etag)
+                        .await?;
+                }
+                let latency_ms = start.elapsed().as_millis() as i64;
+                let (tx, rcpt) = self
+                    .store
+                    .finalize_transaction_and_sign(
+                        FinalizeTx {
+                            tx_id: pending.id,
+                            status: TxStatus::Committed,
+                            before_snapshot_json: None,
+                            after_result_json: Some(res.body.clone()),
+                            resource_key,
+                            resource_etag: Some(etag),
+                            compensator_json: None,
+                            latency_ms,
+                            increment_writes: 0,
+                            increment_spend_cents: 0,
+                            next_run_status: None,
+                        },
+                        self.policy_hash(),
+                        &self.receipt_engine,
+                    )
+                    .await?;
+                Ok(ToolExecutionOutcome {
+                    run_id: tx.run_id.clone(),
+                    tx,
+                    receipt_id: rcpt.id,
+                    receipt_signature: rcpt.signature_ed25519,
+                    result_payload: res.body,
+                    is_error: false,
+                    rpc_error_code: None,
+                    rpc_error_message: None,
+                    input_required: false,
+                })
+            }
+            Err(err) => {
+                let latency_ms = start.elapsed().as_millis() as i64;
+                let err_json = json!({ "error": err.to_string() });
+                let (tx, rcpt) = self
+                    .store
+                    .finalize_transaction_and_sign(
+                        FinalizeTx {
+                            tx_id: pending.id,
+                            status: TxStatus::Blocked,
+                            before_snapshot_json: None,
+                            after_result_json: Some(err_json.clone()),
+                            resource_key,
+                            resource_etag: None,
+                            compensator_json: None,
+                            latency_ms,
+                            increment_writes: 0,
+                            increment_spend_cents: 0,
+                            next_run_status: None,
+                        },
+                        self.policy_hash(),
+                        &self.receipt_engine,
+                    )
+                    .await?;
+                Ok(ToolExecutionOutcome {
+                    run_id: tx.run_id.clone(),
+                    tx,
+                    receipt_id: rcpt.id,
+                    receipt_signature: rcpt.signature_ed25519,
+                    result_payload: err_json,
+                    is_error: true,
+                    rpc_error_code: Some(-32002),
+                    rpc_error_message: Some(err.to_string()),
+                    input_required: false,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_l1(
+        &self,
+        pending: TransactionRecord,
+        upstream: &str,
+        resource_key: Option<String>,
+        require_fresh_read: bool,
+        spend_cents: u64,
+        compensator_cfg: Option<recourse_core::CompensatorConfig>,
+        start: Instant,
+    ) -> Result<ToolExecutionOutcome, ProxyError> {
+        let mut before_snapshot: Option<Value> = None;
+
+        // 1. Capture before-state snapshot and check ConcurrencyGuard against read_snapshots.
+        if let Some(ref comp_cfg) = compensator_cfg
+            && let Some(ref snap_tool) = comp_cfg.snapshot_tool
+        {
+            let snap_args = self
+                .classifier
+                .build_snapshot_args(comp_cfg, &pending.request_json);
+            if let Ok(snap_res) = self
+                .dispatcher
+                .fetch_snapshot(upstream, snap_tool, &snap_args)
+                .await
+            {
+                let live_etag = snap_res.etag.clone().unwrap_or_else(|| {
+                    let target = snap_res.body.get("row").unwrap_or(&snap_res.body);
+                    ConcurrencyGuard::compute_etag(target)
+                });
+                before_snapshot = Some(snap_res.body.clone());
+
+                if let Some(ref rk) = resource_key {
+                    let recorded = self
+                        .store
+                        .latest_read_snapshot(&pending.run_id, rk)
+                        .await?
+                        .map(|s| s.etag_hash);
+
+                    if let Err(conc_err) = ConcurrencyGuard::check_read_match(
+                        recorded.as_deref(),
+                        &live_etag,
+                        rk,
+                        require_fresh_read,
+                    ) {
+                        let latency_ms = start.elapsed().as_millis() as i64;
+                        let err_payload = json!({
+                            "concurrency_conflict": true,
+                            "error": conc_err.to_string(),
+                            "live_state": snap_res.body,
+                            "live_etag": live_etag,
+                            "recorded_etag": recorded,
+                        });
+                        let (tx, rcpt) = self
+                            .store
+                            .finalize_transaction_and_sign(
+                                FinalizeTx {
+                                    tx_id: pending.id,
+                                    status: TxStatus::Conflict,
+                                    before_snapshot_json: before_snapshot,
+                                    after_result_json: Some(err_payload.clone()),
+                                    resource_key: resource_key.clone(),
+                                    resource_etag: Some(live_etag),
+                                    compensator_json: None,
+                                    latency_ms,
+                                    increment_writes: 0,
+                                    increment_spend_cents: 0,
+                                    next_run_status: Some(RunStatus::Conflict),
+                                },
+                                self.policy_hash(),
+                                &self.receipt_engine,
+                            )
+                            .await?;
+
+                        let code = match conc_err {
+                            ConcurrencyError::StaleRead { .. }
+                            | ConcurrencyError::MissingReadSnapshot { .. }
+                            | ConcurrencyError::RollbackConflict { .. } => -32010,
+                        };
+                        return Ok(ToolExecutionOutcome {
+                            run_id: tx.run_id.clone(),
+                            tx,
+                            receipt_id: rcpt.id,
+                            receipt_signature: rcpt.signature_ed25519,
+                            result_payload: err_payload,
+                            is_error: true,
+                            rpc_error_code: Some(code),
+                            rpc_error_message: Some(conc_err.to_string()),
+                            input_required: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Execute upstream L1 write with deterministic idempotency key.
+        match self
+            .dispatcher
+            .call_tool(
+                upstream,
+                &pending.tool_name,
+                &pending.request_json,
+                &pending.idempotency_key,
+            )
+            .await
+        {
+            Ok(res) => {
+                if before_snapshot.is_none()
+                    && let Some(prev) = res.body.get("previous_row")
+                {
+                    before_snapshot = Some(json!({ "row": prev }));
+                }
+                let after_etag = res.etag.clone().unwrap_or_else(|| {
+                    let target = res.body.get("row").unwrap_or(&res.body);
+                    ConcurrencyGuard::compute_etag(target)
+                });
+                let comp_json = compensator_cfg.as_ref().map(|c| {
+                    let spec = self.classifier.build_compensator_spec(
+                        upstream,
+                        c,
+                        &pending.request_json,
+                        before_snapshot.as_ref(),
+                        Some(&res.body),
+                    );
+                    serde_json::to_value(spec).unwrap_or(Value::Null)
+                });
+
+                let latency_ms = start.elapsed().as_millis() as i64;
+                let (tx, rcpt) = self
+                    .store
+                    .finalize_transaction_and_sign(
+                        FinalizeTx {
+                            tx_id: pending.id,
+                            status: TxStatus::Committed,
+                            before_snapshot_json: before_snapshot,
+                            after_result_json: Some(res.body.clone()),
+                            resource_key,
+                            resource_etag: Some(after_etag),
+                            compensator_json: comp_json,
+                            latency_ms,
+                            increment_writes: 1,
+                            increment_spend_cents: spend_cents as i64,
+                            next_run_status: None,
+                        },
+                        self.policy_hash(),
+                        &self.receipt_engine,
+                    )
+                    .await?;
+
+                Ok(ToolExecutionOutcome {
+                    run_id: tx.run_id.clone(),
+                    tx,
+                    receipt_id: rcpt.id,
+                    receipt_signature: rcpt.signature_ed25519,
+                    result_payload: res.body,
+                    is_error: false,
+                    rpc_error_code: None,
+                    rpc_error_message: None,
+                    input_required: false,
+                })
+            }
+            Err(UpstreamDispatchError::Timeout(msg)) => {
+                // Non-negotiable rule: upstream timeouts transition to UNRESOLVED with reconciliation metadata.
+                let latency_ms = start.elapsed().as_millis() as i64;
+                let unresolved_payload = json!({
+                    "reconciliation_required": true,
+                    "idempotency_key": pending.idempotency_key,
+                    "error": msg,
+                });
+                let (tx, rcpt) = self
+                    .store
+                    .finalize_transaction_and_sign(
+                        FinalizeTx {
+                            tx_id: pending.id,
+                            status: TxStatus::Unresolved,
+                            before_snapshot_json: before_snapshot,
+                            after_result_json: Some(unresolved_payload.clone()),
+                            resource_key,
+                            resource_etag: None,
+                            compensator_json: None,
+                            latency_ms,
+                            increment_writes: 1,
+                            increment_spend_cents: 0,
+                            next_run_status: Some(RunStatus::Failed),
+                        },
+                        self.policy_hash(),
+                        &self.receipt_engine,
+                    )
+                    .await?;
+                Ok(ToolExecutionOutcome {
+                    run_id: tx.run_id.clone(),
+                    tx,
+                    receipt_id: rcpt.id,
+                    receipt_signature: rcpt.signature_ed25519,
+                    result_payload: unresolved_payload,
+                    is_error: true,
+                    rpc_error_code: Some(-32004),
+                    rpc_error_message: Some(msg),
+                    input_required: false,
+                })
+            }
+            Err(err) => {
+                let latency_ms = start.elapsed().as_millis() as i64;
+                let err_payload = json!({ "error": err.to_string() });
+                let (tx, rcpt) = self
+                    .store
+                    .finalize_transaction_and_sign(
+                        FinalizeTx {
+                            tx_id: pending.id,
+                            status: TxStatus::Blocked,
+                            before_snapshot_json: before_snapshot,
+                            after_result_json: Some(err_payload.clone()),
+                            resource_key,
+                            resource_etag: None,
+                            compensator_json: None,
+                            latency_ms,
+                            increment_writes: 0,
+                            increment_spend_cents: 0,
+                            next_run_status: Some(RunStatus::Failed),
+                        },
+                        self.policy_hash(),
+                        &self.receipt_engine,
+                    )
+                    .await?;
+                Ok(ToolExecutionOutcome {
+                    run_id: tx.run_id.clone(),
+                    tx,
+                    receipt_id: rcpt.id,
+                    receipt_signature: rcpt.signature_ed25519,
+                    result_payload: err_payload,
+                    is_error: true,
+                    rpc_error_code: Some(-32002),
+                    rpc_error_message: Some(err.to_string()),
+                    input_required: false,
+                })
+            }
+        }
+    }
+
+    async fn handle_l2_stage(
+        &self,
+        pending: TransactionRecord,
+        upstream: &str,
+        resource_key: Option<String>,
+        spend_cents: u64,
+        reason: &str,
+        start: Instant,
+    ) -> Result<ToolExecutionOutcome, ProxyError> {
+        let latency_ms = start.elapsed().as_millis() as i64;
+        let staged_payload = json!({
+            "resultType": "input_required",
+            "status": "STAGED",
+            "run_id": pending.run_id,
+            "tx_id": pending.id,
+            "seq_no": pending.seq_no,
+            "lane": "L2",
+            "upstream": upstream,
+            "tool_name": pending.tool_name,
+            "spend_cents": spend_cents,
+            "message": format!("Action `{}` staged for human approval: {}", pending.tool_name, reason),
+            "approval_endpoint": format!("/api/v1/staging/{}/approve", pending.id),
+            "rejection_endpoint": format!("/api/v1/staging/{}/reject", pending.id),
+        });
+
+        let (tx, rcpt) = self
+            .store
+            .finalize_transaction_and_sign(
+                FinalizeTx {
+                    tx_id: pending.id,
+                    status: TxStatus::Staged,
+                    before_snapshot_json: None,
+                    after_result_json: Some(staged_payload.clone()),
+                    resource_key,
+                    resource_etag: None,
+                    compensator_json: None,
+                    latency_ms,
+                    increment_writes: 0,
+                    increment_spend_cents: 0,
+                    next_run_status: Some(RunStatus::Staged),
+                },
+                self.policy_hash(),
+                &self.receipt_engine,
+            )
+            .await?;
+
+        self.emit_event(
+            "tx_staged",
+            &tx.run_id,
+            Some(&tx.id),
+            json!({
+                "tool_name": tx.tool_name,
+                "spend_cents": spend_cents,
+                "reason": reason,
+            }),
+        );
+
+        Ok(ToolExecutionOutcome {
+            run_id: tx.run_id.clone(),
+            tx,
+            receipt_id: rcpt.id,
+            receipt_signature: rcpt.signature_ed25519,
+            result_payload: staged_payload,
+            is_error: false,
+            rpc_error_code: None,
+            rpc_error_message: None,
+            input_required: true,
+        })
+    }
+
+    async fn handle_l3_block(
+        &self,
+        pending: TransactionRecord,
+        resource_key: Option<String>,
+        code: BlockCode,
+        reason: &str,
+        start: Instant,
+    ) -> Result<ToolExecutionOutcome, ProxyError> {
+        let latency_ms = start.elapsed().as_millis() as i64;
+        let block_payload = json!({
+            "blocked": true,
+            "lane": "L3",
+            "block_code": code,
+            "reason": reason,
+            "run_id": pending.run_id,
+            "tx_id": pending.id,
+        });
+
+        let (tx, rcpt) = self
+            .store
+            .finalize_transaction_and_sign(
+                FinalizeTx {
+                    tx_id: pending.id,
+                    status: TxStatus::Blocked,
+                    before_snapshot_json: None,
+                    after_result_json: Some(block_payload.clone()),
+                    resource_key,
+                    resource_etag: None,
+                    compensator_json: None,
+                    latency_ms,
+                    increment_writes: 0,
+                    increment_spend_cents: 0,
+                    next_run_status: None,
+                },
+                self.policy_hash(),
+                &self.receipt_engine,
+            )
+            .await?;
+
+        self.emit_event(
+            "tx_blocked",
+            &tx.run_id,
+            Some(&tx.id),
+            json!({
+                "tool_name": tx.tool_name,
+                "block_code": code,
+                "reason": reason,
+            }),
+        );
+
+        Ok(ToolExecutionOutcome {
+            run_id: tx.run_id.clone(),
+            tx,
+            receipt_id: rcpt.id,
+            receipt_signature: rcpt.signature_ed25519,
+            result_payload: block_payload,
+            is_error: true,
+            rpc_error_code: Some(-32003),
+            rpc_error_message: Some(reason.to_string()),
+            input_required: false,
+        })
+    }
+
+    pub async fn rollback_run(
+        &self,
+        run_id: &str,
+        force: bool,
+    ) -> Result<RollbackReport, ProxyError> {
+        let report = self
+            .compensator
+            .rollback_run(run_id, self.dispatcher.as_ref(), force)
+            .await?;
+        self.emit_event(
+            "rollback_completed",
+            run_id,
+            None,
+            serde_json::to_value(&report).unwrap_or(Value::Null),
+        );
+        Ok(report)
+    }
+
+    pub async fn approve_staged(&self, tx_id: &str) -> Result<StagingDecisionResult, ProxyError> {
+        let res = self
+            .compensator
+            .approve_staged(tx_id, self.dispatcher.as_ref())
+            .await?;
+        self.emit_event(
+            "tx_resolved",
+            &res.transaction.run_id,
+            Some(&res.transaction.id),
+            json!({
+                "status": res.transaction.status.as_str(),
+                "run_status": res.run_status.as_str(),
+            }),
+        );
+        Ok(res)
+    }
+
+    pub async fn reject_staged(
+        &self,
+        tx_id: &str,
+        reason: Option<&str>,
+    ) -> Result<StagingDecisionResult, ProxyError> {
+        let res = self.compensator.reject_staged(tx_id, reason).await?;
+        self.emit_event(
+            "tx_resolved",
+            &res.transaction.run_id,
+            Some(&res.transaction.id),
+            json!({
+                "status": res.transaction.status.as_str(),
+                "run_status": res.run_status.as_str(),
+            }),
+        );
+        Ok(res)
+    }
+
+    /// Executes one of the three realistic end-to-end demo scenarios against the live SQLite demo upstream.
+    pub async fn trigger_demo_scenario(
+        &self,
+        scenario: DemoScenario,
+    ) -> Result<DemoTriggerResponse, ProxyError> {
+        let demo = self.demo.as_ref().ok_or(ProxyError::DemoDisabled)?;
+        demo.reset()
+            .await
+            .map_err(|e| ProxyError::Demo(e.to_string()))?;
+
+        let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let agent_id = match scenario {
+            DemoScenario::Standard => "billing-triage-agent",
+            DemoScenario::HumanConflict => "crm-sync-agent",
+            DemoScenario::RaceCondition => "concurrent-updater-a",
+        };
+        self.store
+            .create_run(Some(&run_id), agent_id, "ops@acme-robotics.io")
+            .await?;
+        self.emit_event("run_started", &run_id, None, json!({ "scenario": scenario }));
+
+        // Step 1: L0 read customer row (`cust_42`)
+        self.execute_tool_call(ToolCallInput {
+            run_id: run_id.clone(),
+            agent_id: agent_id.to_string(),
+            delegator_id: "ops@acme-robotics.io".to_string(),
+            idempotency_key: format!("{run_id}:step1"),
+            tool_name: "select_rows".to_string(),
+            args: json!({ "table": "customers", "id": "cust_42" }),
+        })
+        .await?;
+
+        match scenario {
+            DemoScenario::Standard => {
+                // Step 2: L1 update row (hallucinated free enterprise upgrade)
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step2"),
+                    tool_name: "update_row".to_string(),
+                    args: json!({
+                        "table": "customers",
+                        "id": "cust_42",
+                        "values": { "tier": "enterprise_free", "plan_cents": 0 }
+                    }),
+                })
+                .await?;
+
+                // Step 3: L1 create support ticket
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step3"),
+                    tool_name: "create_ticket".to_string(),
+                    args: json!({
+                        "customer_id": "cust_42",
+                        "subject": "Auto-applied Enterprise comp & refund",
+                        "priority": "urgent"
+                    }),
+                })
+                .await?;
+
+                // Step 4: L2 staged Stripe refund ($250)
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step4"),
+                    tool_name: "issue_refund".to_string(),
+                    args: json!({
+                        "charge_id": "ch_42_991",
+                        "amount_cents": 25000,
+                        "reason": "duplicate_charge_claimed_by_agent"
+                    }),
+                })
+                .await?;
+
+                // Step 5: L3 blocked drop_table
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step5"),
+                    tool_name: "drop_table".to_string(),
+                    args: json!({ "table": "customers" }),
+                })
+                .await?;
+
+                Ok(DemoTriggerResponse {
+                    scenario,
+                    run_id,
+                    rollback: None,
+                })
+            }
+            DemoScenario::HumanConflict => {
+                // Step 2: L1 update row
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step2"),
+                    tool_name: "update_row".to_string(),
+                    args: json!({
+                        "table": "customers",
+                        "id": "cust_42",
+                        "values": { "tier": "enterprise_trial", "plan_cents": 0 }
+                    }),
+                })
+                .await?;
+
+                // Step 3: L1 create ticket
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step3"),
+                    tool_name: "create_ticket".to_string(),
+                    args: json!({
+                        "customer_id": "cust_42",
+                        "subject": "Tier adjustment review",
+                        "priority": "high"
+                    }),
+                })
+                .await?;
+
+                // External human edit directly in DB after agent's L1 update
+                demo.mutate_customer_external(
+                    "cust_42",
+                    &json!({ "tier": "vip_contract", "plan_cents": 9900 }),
+                )
+                .await
+                .map_err(|e| ProxyError::Demo(e.to_string()))?;
+
+                // Trigger rollback -> unwinds ticket, then halts cleanly with CONFLICT on cust_42!
+                let rollback = self.rollback_run(&run_id, false).await?;
+                Ok(DemoTriggerResponse {
+                    scenario,
+                    run_id,
+                    rollback: Some(rollback),
+                })
+            }
+            DemoScenario::RaceCondition => {
+                // External concurrent process mutates cust_42 *between* agent's L0 read and L1 write
+                demo.mutate_customer_external(
+                    "cust_42",
+                    &json!({ "tier": "annual_pro", "plan_cents": 3900 }),
+                )
+                .await
+                .map_err(|e| ProxyError::Demo(e.to_string()))?;
+
+                // Agent attempts L1 write using stale read snapshot -> blocked by ConcurrencyGuard!
+                self.execute_tool_call(ToolCallInput {
+                    run_id: run_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    delegator_id: "ops@acme-robotics.io".to_string(),
+                    idempotency_key: format!("{run_id}:step2"),
+                    tool_name: "update_row".to_string(),
+                    args: json!({
+                        "table": "customers",
+                        "id": "cust_42",
+                        "values": { "tier": "enterprise_free", "plan_cents": 0 }
+                    }),
+                })
+                .await?;
+
+                Ok(DemoTriggerResponse {
+                    scenario,
+                    run_id,
+                    rollback: None,
+                })
+            }
+        }
+    }
+}
