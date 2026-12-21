@@ -1,0 +1,933 @@
+use chrono::{DateTime, Utc};
+use epoch_core::{
+    GENESIS_HASH, Lane, Receipt, ReceiptEngine, ReceiptVerificationInput, RunStatus,
+    TransactionPayload, TxStatus, VerificationReport, canonical_json_string,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::time::Duration;
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("json serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid enum value `{0}` in database")]
+    InvalidEnum(String),
+    #[error("record not found: {0}")]
+    NotFound(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: String,
+    pub agent_id: String,
+    pub delegator_id: String,
+    pub status: RunStatus,
+    pub blast_writes_count: i64,
+    pub blast_spend_cents: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionRecord {
+    pub id: String,
+    pub run_id: String,
+    pub seq_no: i64,
+    pub idempotency_key: String,
+    pub tool_name: String,
+    pub lane: Lane,
+    pub status: TxStatus,
+    pub request_json: Value,
+    pub before_snapshot_json: Option<Value>,
+    pub after_result_json: Option<Value>,
+    pub resource_key: Option<String>,
+    pub resource_etag: Option<String>,
+    pub compensator_json: Option<Value>,
+    pub latency_ms: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+impl TransactionRecord {
+    pub fn to_payload(&self) -> TransactionPayload {
+        TransactionPayload {
+            tx_id: self.id.clone(),
+            run_id: self.run_id.clone(),
+            seq_no: self.seq_no,
+            idempotency_key: self.idempotency_key.clone(),
+            tool_name: self.tool_name.clone(),
+            lane: self.lane,
+            status: self.status,
+            request_json: self.request_json.clone(),
+            before_snapshot_json: self.before_snapshot_json.clone(),
+            after_result_json: self.after_result_json.clone(),
+            resource_key: self.resource_key.clone(),
+            resource_etag: self.resource_etag.clone(),
+            compensator_json: self.compensator_json.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadSnapshotRecord {
+    pub id: String,
+    pub run_id: String,
+    pub resource_key: String,
+    pub etag_hash: String,
+    pub captured_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunDetail {
+    pub run: RunRecord,
+    pub transactions: Vec<TransactionRecord>,
+    pub receipts: Vec<Receipt>,
+    pub read_snapshots: Vec<ReadSnapshotRecord>,
+    pub verification: VerificationReport,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPendingTx {
+    pub run_id: String,
+    pub idempotency_key: String,
+    pub tool_name: String,
+    pub lane: Lane,
+    pub request_json: Value,
+    pub resource_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinalizeTx {
+    pub tx_id: String,
+    pub status: TxStatus,
+    pub before_snapshot_json: Option<Value>,
+    pub after_result_json: Option<Value>,
+    pub resource_key: Option<String>,
+    pub resource_etag: Option<String>,
+    pub compensator_json: Option<Value>,
+    pub latency_ms: i64,
+    pub increment_writes: i64,
+    pub increment_spend_cents: i64,
+    pub next_run_status: Option<RunStatus>,
+}
+
+#[derive(Clone)]
+pub struct EpochStore {
+    pool: SqlitePool,
+}
+
+impl EpochStore {
+    pub async fn connect(database_url: &str) -> Result<Self, StoreError> {
+        let is_memory = database_url.contains(":memory:");
+        let options = SqliteConnectOptions::from_str(database_url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(5000));
+
+        let max_conns = if is_memory { 1 } else { 8 };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_conns)
+            .connect_with(options)
+            .await?;
+
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    pub async fn in_memory() -> Result<Self, StoreError> {
+        Self::connect("sqlite::memory:").await
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn create_run(
+        &self,
+        run_id: Option<&str>,
+        agent_id: &str,
+        delegator_id: &str,
+    ) -> Result<RunRecord, StoreError> {
+        let id = run_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("run_{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO runs (id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, created_at, updated_at)
+             VALUES (?, ?, ?, 'ACTIVE', 0, 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(agent_id)
+        .bind(delegator_id)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(RunRecord {
+            id,
+            agent_id: agent_id.to_string(),
+            delegator_id: delegator_id.to_string(),
+            status: RunStatus::Active,
+            blast_writes_count: 0,
+            blast_spend_cents: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub async fn ensure_run(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        delegator_id: &str,
+    ) -> Result<RunRecord, StoreError> {
+        if let Some(existing) = self.get_run(run_id).await? {
+            return Ok(existing);
+        }
+        self.create_run(Some(run_id), agent_id, delegator_id).await
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, created_at, updated_at
+             FROM runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_run).transpose()
+    }
+
+    pub async fn list_runs(&self, limit: i64) -> Result<Vec<RunRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, created_at, updated_at
+             FROM runs ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_run).collect()
+    }
+
+    pub async fn update_run_status(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+    ) -> Result<(), StoreError> {
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query("UPDATE runs SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(&now_str)
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("run `{run_id}`")));
+        }
+        Ok(())
+    }
+
+    pub async fn count_identical_calls(
+        &self,
+        run_id: &str,
+        tool_name: &str,
+        request_json: &Value,
+    ) -> Result<u64, StoreError> {
+        let canonical = canonical_json_string(request_json);
+        let row = sqlx::query(
+            "SELECT COUNT(*) as cnt FROM transactions
+             WHERE run_id = ? AND tool_name = ? AND request_json = ? AND status != 'BLOCKED'",
+        )
+        .bind(run_id)
+        .bind(tool_name)
+        .bind(&canonical)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let cnt: i64 = row.get("cnt");
+        Ok(cnt.max(0) as u64)
+    }
+
+    /// Writes a `PENDING` transaction record into the SQLite WAL *before* executing any upstream call.
+    pub async fn begin_pending_transaction(
+        &self,
+        input: NewPendingTx,
+    ) -> Result<TransactionRecord, StoreError> {
+        let mut db_tx = self.pool.begin().await?;
+
+        let seq_row = sqlx::query(
+            "SELECT COALESCE(MAX(seq_no), 0) + 1 AS next_seq FROM transactions WHERE run_id = ?",
+        )
+        .bind(&input.run_id)
+        .fetch_one(&mut *db_tx)
+        .await?;
+        let seq_no: i64 = seq_row.get("next_seq");
+
+        let id = format!("tx_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let canonical_req = canonical_json_string(&input.request_json);
+
+        sqlx::query(
+            "INSERT INTO transactions
+             (id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json, resource_key, latency_ms, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, 0, ?)",
+        )
+        .bind(&id)
+        .bind(&input.run_id)
+        .bind(seq_no)
+        .bind(&input.idempotency_key)
+        .bind(&input.tool_name)
+        .bind(input.lane.as_str())
+        .bind(&canonical_req)
+        .bind(&input.resource_key)
+        .bind(&now_str)
+        .execute(&mut *db_tx)
+        .await?;
+
+        db_tx.commit().await?;
+
+        Ok(TransactionRecord {
+            id,
+            run_id: input.run_id,
+            seq_no,
+            idempotency_key: input.idempotency_key,
+            tool_name: input.tool_name,
+            lane: input.lane,
+            status: TxStatus::Pending,
+            request_json: serde_json::from_str(&canonical_req)?,
+            before_snapshot_json: None,
+            after_result_json: None,
+            resource_key: input.resource_key,
+            resource_etag: None,
+            compensator_json: None,
+            latency_ms: 0,
+            created_at: now,
+        })
+    }
+
+    /// Atomically updates a `PENDING` transaction to its outcome state, updates blast-radius
+    /// counters, and appends an Ed25519-signed hash-chained receipt.
+    pub async fn finalize_transaction_and_sign(
+        &self,
+        fin: FinalizeTx,
+        policy_hash: &str,
+        engine: &ReceiptEngine,
+    ) -> Result<(TransactionRecord, Receipt), StoreError> {
+        let mut db_tx = self.pool.begin().await?;
+
+        let existing = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, created_at
+             FROM transactions WHERE id = ?",
+        )
+        .bind(&fin.tx_id)
+        .fetch_optional(&mut *db_tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("transaction `{}`", fin.tx_id)))?;
+
+        let mut tx_rec = row_to_tx(existing)?;
+        tx_rec.status = fin.status;
+        tx_rec.before_snapshot_json = fin.before_snapshot_json;
+        tx_rec.after_result_json = fin.after_result_json;
+        if fin.resource_key.is_some() {
+            tx_rec.resource_key = fin.resource_key;
+        }
+        if fin.resource_etag.is_some() {
+            tx_rec.resource_etag = fin.resource_etag;
+        }
+        tx_rec.compensator_json = fin.compensator_json;
+        tx_rec.latency_ms = fin.latency_ms;
+
+        let before_str = tx_rec
+            .before_snapshot_json
+            .as_ref()
+            .map(canonical_json_string);
+        let after_str = tx_rec.after_result_json.as_ref().map(canonical_json_string);
+        let comp_str = tx_rec.compensator_json.as_ref().map(canonical_json_string);
+
+        sqlx::query(
+            "UPDATE transactions
+             SET status = ?, before_snapshot_json = ?, after_result_json = ?,
+                 resource_key = ?, resource_etag = ?, compensator_json = ?, latency_ms = ?
+             WHERE id = ?",
+        )
+        .bind(tx_rec.status.as_str())
+        .bind(&before_str)
+        .bind(&after_str)
+        .bind(&tx_rec.resource_key)
+        .bind(&tx_rec.resource_etag)
+        .bind(&comp_str)
+        .bind(tx_rec.latency_ms)
+        .bind(&tx_rec.id)
+        .execute(&mut *db_tx)
+        .await?;
+
+        let now_str = Utc::now().to_rfc3339();
+        if let Some(run_status) = fin.next_run_status {
+            sqlx::query(
+                "UPDATE runs
+                 SET blast_writes_count = blast_writes_count + ?,
+                     blast_spend_cents = blast_spend_cents + ?,
+                     status = ?,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(fin.increment_writes)
+            .bind(fin.increment_spend_cents)
+            .bind(run_status.as_str())
+            .bind(&now_str)
+            .bind(&tx_rec.run_id)
+            .execute(&mut *db_tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE runs
+                 SET blast_writes_count = blast_writes_count + ?,
+                     blast_spend_cents = blast_spend_cents + ?,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(fin.increment_writes)
+            .bind(fin.increment_spend_cents)
+            .bind(&now_str)
+            .bind(&tx_rec.run_id)
+            .execute(&mut *db_tx)
+            .await?;
+        }
+
+        let receipt = insert_chained_receipt(&mut db_tx, &tx_rec, policy_hash, engine).await?;
+
+        db_tx.commit().await?;
+        Ok((tx_rec, receipt))
+    }
+
+    /// Transitions an existing transaction (e.g. `STAGED -> APPROVED|REJECTED`, `COMMITTED -> ROLLED_BACK|CONFLICT`)
+    /// and appends a new cryptographic receipt preserving the full hash chain.
+    pub async fn transition_transaction_and_sign(
+        &self,
+        tx_id: &str,
+        next_status: TxStatus,
+        after_result_json: Option<Value>,
+        resource_etag: Option<String>,
+        policy_hash: &str,
+        engine: &ReceiptEngine,
+    ) -> Result<(TransactionRecord, Receipt), StoreError> {
+        let mut db_tx = self.pool.begin().await?;
+
+        let row = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, created_at
+             FROM transactions WHERE id = ?",
+        )
+        .bind(tx_id)
+        .fetch_optional(&mut *db_tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("transaction `{tx_id}`")))?;
+
+        let mut tx_rec = row_to_tx(row)?;
+        tx_rec.status = next_status;
+        if let Some(after) = after_result_json {
+            tx_rec.after_result_json = Some(after);
+        }
+        if let Some(etag) = resource_etag {
+            tx_rec.resource_etag = Some(etag);
+        }
+
+        let after_str = tx_rec.after_result_json.as_ref().map(canonical_json_string);
+
+        sqlx::query(
+            "UPDATE transactions SET status = ?, after_result_json = ?, resource_etag = ? WHERE id = ?",
+        )
+        .bind(tx_rec.status.as_str())
+        .bind(&after_str)
+        .bind(&tx_rec.resource_etag)
+        .bind(&tx_rec.id)
+        .execute(&mut *db_tx)
+        .await?;
+
+        let receipt = insert_chained_receipt(&mut db_tx, &tx_rec, policy_hash, engine).await?;
+
+        db_tx.commit().await?;
+        Ok((tx_rec, receipt))
+    }
+
+    pub async fn get_transaction(&self, tx_id: &str) -> Result<Option<TransactionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, created_at
+             FROM transactions WHERE id = ?",
+        )
+        .bind(tx_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_tx).transpose()
+    }
+
+    pub async fn list_transactions_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<TransactionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, created_at
+             FROM transactions WHERE run_id = ? ORDER BY seq_no ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_tx).collect()
+    }
+
+    /// Fetches all `COMMITTED` L1 transactions for a run in reverse `seq_no` (LIFO) order.
+    pub async fn list_reversible_l1_lifo(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<TransactionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, created_at
+             FROM transactions
+             WHERE run_id = ? AND lane = 'L1' AND status = 'COMMITTED'
+             ORDER BY seq_no DESC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_tx).collect()
+    }
+
+    pub async fn list_staged_transactions(&self) -> Result<Vec<TransactionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, created_at
+             FROM transactions
+             WHERE status = 'STAGED'
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_tx).collect()
+    }
+
+    pub async fn record_read_snapshot(
+        &self,
+        run_id: &str,
+        resource_key: &str,
+        etag_hash: &str,
+    ) -> Result<ReadSnapshotRecord, StoreError> {
+        let id = format!("snap_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO read_snapshots (id, run_id, resource_key, etag_hash, captured_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(run_id)
+        .bind(resource_key)
+        .bind(etag_hash)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(ReadSnapshotRecord {
+            id,
+            run_id: run_id.to_string(),
+            resource_key: resource_key.to_string(),
+            etag_hash: etag_hash.to_string(),
+            captured_at: now,
+        })
+    }
+
+    pub async fn latest_read_snapshot(
+        &self,
+        run_id: &str,
+        resource_key: &str,
+    ) -> Result<Option<ReadSnapshotRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, run_id, resource_key, etag_hash, captured_at
+             FROM read_snapshots
+             WHERE run_id = ? AND resource_key = ?
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(run_id)
+        .bind(resource_key)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_snapshot).transpose()
+    }
+
+    pub async fn list_read_snapshots_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<ReadSnapshotRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, run_id, resource_key, etag_hash, captured_at
+             FROM read_snapshots WHERE run_id = ? ORDER BY rowid ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_snapshot).collect()
+    }
+
+    pub async fn list_receipts_for_run(&self, run_id: &str) -> Result<Vec<Receipt>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, tx_id, run_id, seq_no, policy_hash, prev_hash, payload_hash,
+                    signature_ed25519, public_key, created_at
+             FROM receipts WHERE run_id = ? ORDER BY seq_no ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_receipt).transpose_vec()
+    }
+
+    pub async fn verify_run_chain(&self, run_id: &str) -> Result<VerificationReport, StoreError> {
+        let txs = self.list_transactions_for_run(run_id).await?;
+        let receipts = self.list_receipts_for_run(run_id).await?;
+
+        let mut latest_receipt_by_tx: HashMap<&str, i64> = HashMap::new();
+        for r in &receipts {
+            latest_receipt_by_tx.insert(r.tx_id.as_str(), r.seq_no);
+        }
+
+        let payloads: HashMap<&str, TransactionPayload> = txs
+            .iter()
+            .map(|t| (t.id.as_str(), t.to_payload()))
+            .collect();
+
+        let inputs: Vec<ReceiptVerificationInput<'_>> = receipts
+            .iter()
+            .map(|r| {
+                let is_latest = latest_receipt_by_tx.get(r.tx_id.as_str()) == Some(&r.seq_no);
+                let payload = if is_latest {
+                    payloads.get(r.tx_id.as_str())
+                } else {
+                    None
+                };
+                ReceiptVerificationInput {
+                    receipt: r,
+                    payload,
+                }
+            })
+            .collect();
+
+        Ok(ReceiptEngine::verify_chain(&inputs))
+    }
+
+    pub async fn get_run_detail(&self, run_id: &str) -> Result<Option<RunDetail>, StoreError> {
+        let Some(run) = self.get_run(run_id).await? else {
+            return Ok(None);
+        };
+        let transactions = self.list_transactions_for_run(run_id).await?;
+        let receipts = self.list_receipts_for_run(run_id).await?;
+        let read_snapshots = self.list_read_snapshots_for_run(run_id).await?;
+        let verification = self.verify_run_chain(run_id).await?;
+        Ok(Some(RunDetail {
+            run,
+            transactions,
+            receipts,
+            read_snapshots,
+            verification,
+        }))
+    }
+}
+
+async fn insert_chained_receipt(
+    db_tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx_rec: &TransactionRecord,
+    policy_hash: &str,
+    engine: &ReceiptEngine,
+) -> Result<Receipt, StoreError> {
+    let last_receipt_row = sqlx::query(
+        "SELECT id, tx_id, run_id, seq_no, policy_hash, prev_hash, payload_hash,
+                signature_ed25519, public_key, created_at
+         FROM receipts WHERE run_id = ? ORDER BY seq_no DESC LIMIT 1",
+    )
+    .bind(&tx_rec.run_id)
+    .fetch_optional(&mut **db_tx)
+    .await?;
+
+    let (next_seq, prev_hash) = match last_receipt_row {
+        Some(row) => {
+            let prev = row_to_receipt(row)?;
+            (prev.seq_no + 1, prev.chain_hash())
+        }
+        None => (1, GENESIS_HASH.to_string()),
+    };
+
+    let payload = tx_rec.to_payload();
+    let receipt = engine.sign_transaction_with_seq(&payload, next_seq, policy_hash, &prev_hash);
+
+    sqlx::query(
+        "INSERT INTO receipts
+         (id, tx_id, run_id, seq_no, policy_hash, prev_hash, payload_hash, signature_ed25519, public_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&receipt.id)
+    .bind(&receipt.tx_id)
+    .bind(&receipt.run_id)
+    .bind(receipt.seq_no)
+    .bind(&receipt.policy_hash)
+    .bind(&receipt.prev_hash)
+    .bind(&receipt.payload_hash)
+    .bind(&receipt.signature_ed25519)
+    .bind(&receipt.public_key)
+    .bind(receipt.created_at.to_rfc3339())
+    .execute(&mut **db_tx)
+    .await?;
+
+    Ok(receipt)
+}
+
+trait TransposeVec<T> {
+    fn transpose_vec(self) -> Result<Vec<T>, StoreError>;
+}
+
+impl<I> TransposeVec<Receipt> for I
+where
+    I: IntoIterator<Item = Result<Receipt, StoreError>>,
+{
+    fn transpose_vec(self) -> Result<Vec<Receipt>, StoreError> {
+        self.into_iter().collect()
+    }
+}
+
+fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<RunRecord, StoreError> {
+    let status_str: String = row.get("status");
+    let created_str: String = row.get("created_at");
+    let updated_str: String = row.get("updated_at");
+    Ok(RunRecord {
+        id: row.get("id"),
+        agent_id: row.get("agent_id"),
+        delegator_id: row.get("delegator_id"),
+        status: RunStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
+        blast_writes_count: row.get("blast_writes_count"),
+        blast_spend_cents: row.get("blast_spend_cents"),
+        created_at: parse_dt(&created_str)?,
+        updated_at: parse_dt(&updated_str)?,
+    })
+}
+
+fn row_to_tx(row: sqlx::sqlite::SqliteRow) -> Result<TransactionRecord, StoreError> {
+    let lane_str: String = row.get("lane");
+    let status_str: String = row.get("status");
+    let req_str: String = row.get("request_json");
+    let before_str: Option<String> = row.get("before_snapshot_json");
+    let after_str: Option<String> = row.get("after_result_json");
+    let comp_str: Option<String> = row.get("compensator_json");
+    let created_str: String = row.get("created_at");
+
+    Ok(TransactionRecord {
+        id: row.get("id"),
+        run_id: row.get("run_id"),
+        seq_no: row.get("seq_no"),
+        idempotency_key: row.get("idempotency_key"),
+        tool_name: row.get("tool_name"),
+        lane: Lane::parse(&lane_str).ok_or(StoreError::InvalidEnum(lane_str))?,
+        status: TxStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
+        request_json: serde_json::from_str(&req_str)?,
+        before_snapshot_json: before_str.as_deref().map(serde_json::from_str).transpose()?,
+        after_result_json: after_str.as_deref().map(serde_json::from_str).transpose()?,
+        resource_key: row.get("resource_key"),
+        resource_etag: row.get("resource_etag"),
+        compensator_json: comp_str.as_deref().map(serde_json::from_str).transpose()?,
+        latency_ms: row.get("latency_ms"),
+        created_at: parse_dt(&created_str)?,
+    })
+}
+
+fn row_to_receipt(row: sqlx::sqlite::SqliteRow) -> Result<Receipt, StoreError> {
+    let created_str: String = row.get("created_at");
+    Ok(Receipt {
+        id: row.get("id"),
+        tx_id: row.get("tx_id"),
+        run_id: row.get("run_id"),
+        seq_no: row.get("seq_no"),
+        policy_hash: row.get("policy_hash"),
+        prev_hash: row.get("prev_hash"),
+        payload_hash: row.get("payload_hash"),
+        signature_ed25519: row.get("signature_ed25519"),
+        public_key: row.get("public_key"),
+        created_at: parse_dt(&created_str)?,
+    })
+}
+
+fn row_to_snapshot(row: sqlx::sqlite::SqliteRow) -> Result<ReadSnapshotRecord, StoreError> {
+    let captured_str: String = row.get("captured_at");
+    Ok(ReadSnapshotRecord {
+        id: row.get("id"),
+        run_id: row.get("run_id"),
+        resource_key: row.get("resource_key"),
+        etag_hash: row.get("etag_hash"),
+        captured_at: parse_dt(&captured_str)?,
+    })
+}
+
+fn parse_dt(s: &str) -> Result<DateTime<Utc>, StoreError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| StoreError::InvalidEnum(s.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn wal_pending_commit_and_tamper_detection() {
+        let store = EpochStore::in_memory().await.expect("in-memory store");
+        let engine = ReceiptEngine::generate();
+        let run = store
+            .create_run(Some("run_wal_1"), "agent_alpha", "user_admin")
+            .await
+            .unwrap();
+
+        let pending = store
+            .begin_pending_transaction(NewPendingTx {
+                run_id: run.id.clone(),
+                idempotency_key: "idem_1".to_string(),
+                tool_name: "update_row".to_string(),
+                lane: Lane::L1,
+                request_json: json!({ "table": "customers", "id": "cust_42", "values": { "tier": "enterprise" } }),
+                resource_key: Some("postgres:customers:cust_42".to_string()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(pending.status, TxStatus::Pending);
+        assert_eq!(pending.seq_no, 1);
+
+        let (committed, _r1) = store
+            .finalize_transaction_and_sign(
+                FinalizeTx {
+                    tx_id: pending.id.clone(),
+                    status: TxStatus::Committed,
+                    before_snapshot_json: Some(json!({ "tier": "pro" })),
+                    after_result_json: Some(json!({ "tier": "enterprise" })),
+                    resource_key: Some("postgres:customers:cust_42".to_string()),
+                    resource_etag: Some("etag_after".to_string()),
+                    compensator_json: None,
+                    latency_ms: 4,
+                    increment_writes: 1,
+                    increment_spend_cents: 0,
+                    next_run_status: Some(RunStatus::Committed),
+                },
+                "policy_hash_v1",
+                &engine,
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.status, TxStatus::Committed);
+
+        // Transition to ROLLED_BACK and verify the extended receipt chain remains valid.
+        let (rolled_back, _r2) = store
+            .transition_transaction_and_sign(
+                &committed.id,
+                TxStatus::RolledBack,
+                None,
+                None,
+                "policy_hash_v1",
+                &engine,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rolled_back.status, TxStatus::RolledBack);
+
+        let report = store.verify_run_chain(&run.id).await.unwrap();
+        assert!(report.valid, "expected valid chain: {:?}", report);
+        assert_eq!(report.checked_count, 2);
+
+        // Mutate 1 byte in persisted transaction JSON directly in SQLite -> verification must fail.
+        sqlx::query("UPDATE transactions SET request_json = ? WHERE id = ?")
+            .bind(r#"{"id":"cust_42","table":"customers","values":{"tier":"tampered!"}}"#)
+            .bind(&committed.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let tampered_report = store.verify_run_chain(&run.id).await.unwrap();
+        assert!(!tampered_report.valid);
+    }
+
+    #[tokio::test]
+    async fn sqlite_wal_mode_and_read_snapshot_stale_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("epoch_wal_test.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let store = EpochStore::connect(&db_url).await.unwrap();
+
+        let mode_row = sqlx::query("PRAGMA journal_mode;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let mode: String = mode_row.get(0);
+        assert_eq!(mode.to_lowercase(), "wal");
+
+        let run = store
+            .create_run(Some("run_snap_1"), "agent_beta", "user_admin")
+            .await
+            .unwrap();
+
+        let etag_v1 = epoch_core::ConcurrencyGuard::compute_etag(&json!({ "tier": "pro" }));
+        store
+            .record_read_snapshot(&run.id, "postgres:customers:cust_42", &etag_v1)
+            .await
+            .unwrap();
+
+        let snap = store
+            .latest_read_snapshot(&run.id, "postgres:customers:cust_42")
+            .await
+            .unwrap()
+            .expect("snapshot exists");
+        assert_eq!(snap.etag_hash, etag_v1);
+
+        let etag_v2 = epoch_core::ConcurrencyGuard::compute_etag(&json!({ "tier": "enterprise" }));
+        let err = epoch_core::ConcurrencyGuard::check_read_match(
+            Some(&snap.etag_hash),
+            &etag_v2,
+            "postgres:customers:cust_42",
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            epoch_core::ConcurrencyError::StaleRead { .. }
+        ));
+    }
+}

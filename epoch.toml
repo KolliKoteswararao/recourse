@@ -1,0 +1,103 @@
+# EPOCH Policy & Declarative Compensator Manifest
+version = 1
+
+[proxy]
+listen_addr = "127.0.0.1:4310"
+database_url = "sqlite://epoch.db?mode=rwc"
+signing_key_env = "EPOCH_SIGNING_KEY"
+
+[blast_radius]
+max_writes_per_run = 10
+max_spend_cents_per_run = 50000 # $500.00 hard cap per run
+max_identical_calls = 3
+
+[upstreams.postgres]
+transport = "http"
+endpoint = "http://127.0.0.1:4310/demo-upstream/postgres"
+auth_header_env = "POSTGRES_MCP_TOKEN"
+
+[upstreams.tickets]
+transport = "http"
+endpoint = "http://127.0.0.1:4310/demo-upstream/tickets"
+auth_header_env = "TICKETS_MCP_TOKEN"
+
+[upstreams.stripe]
+transport = "http"
+endpoint = "http://127.0.0.1:4310/demo-upstream/stripe"
+auth_header_env = "STRIPE_MCP_SECRET"
+
+# ----------------------------------------------------------------------
+# Deterministic Lane Classification Rules (L0 - L3)
+# ----------------------------------------------------------------------
+
+# L0: Read operations (pass-through + ETag snapshot capture)
+[[rules]]
+tool = "select_rows"
+upstream = "postgres"
+lane = "L0"
+resource_key_template = "postgres:{table}:{id}"
+description = "Read customer or ledger rows and record ETag snapshot"
+
+[[rules]]
+tool = "get_ticket"
+upstream = "tickets"
+lane = "L0"
+resource_key_template = "tickets:{ticket_id}"
+description = "Read support ticket state and record ETag snapshot"
+
+# L1: Reversible writes (snapshot before-state + LIFO compensator)
+[[rules]]
+tool = "update_row"
+upstream = "postgres"
+lane = "L1"
+resource_key_template = "postgres:{table}:{id}"
+require_fresh_read = true
+description = "Update row in Postgres with pre-mutation row snapshot"
+
+[[rules]]
+tool = "create_ticket"
+upstream = "tickets"
+lane = "L1"
+resource_key_template = "tickets:{customer_id}"
+description = "Create CRM support ticket with paired delete compensator"
+
+# L2: Staged irreversible actions (human approval gate)
+[[rules]]
+tool = "issue_refund"
+upstream = "stripe"
+lane = "L2"
+resource_key_template = "stripe:refund:{charge_id}"
+spend_cents_path = "$.request.amount_cents"
+description = "Issue Stripe refund (requires human sign-off; subject to $500 blast-radius cap)"
+
+# L3: Blocked destructive operations
+[[rules]]
+tool = "drop_table"
+upstream = "postgres"
+lane = "L3"
+reason = "Destructive DDL (drop_table) is unconditionally prohibited by policy"
+
+# ----------------------------------------------------------------------
+# Declarative Compensator Mappings
+# ----------------------------------------------------------------------
+
+[[compensators]]
+tool = "update_row"
+snapshot_tool = "select_rows"
+undo_tool = "update_row"
+[compensators.snapshot_param_map]
+table = "$.request.table"
+id = "$.request.id"
+[compensators.param_map]
+table = "$.request.table"
+id = "$.request.id"
+values = "$.before.row"
+
+[[compensators]]
+tool = "create_ticket"
+snapshot_tool = "get_ticket"
+undo_tool = "delete_ticket"
+[compensators.snapshot_param_map]
+ticket_id = "$.after.ticket_id"
+[compensators.param_map]
+ticket_id = "$.after.ticket_id"

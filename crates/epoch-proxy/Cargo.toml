@@ -1,0 +1,11 @@
+[package]
+name = "epoch-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+epoch-compensator = { path = "../epoch-compensator" }
+epoch-core = { path = "../epoch-core" }
+epoch-store = { path = "../epoch-store" }
