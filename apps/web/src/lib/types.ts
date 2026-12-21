@@ -19,7 +19,11 @@ export type TxStatus =
   | "UNRESOLVED"
   | "BLOCKED";
 
-export type DemoScenario = "standard" | "human_conflict" | "race_condition";
+export type DemoScenario =
+  | "standard"
+  | "human_conflict"
+  | "race_condition"
+  | "rug_pull";
 
 export interface RunRecord {
   id: string;
@@ -159,6 +163,67 @@ export interface PolicySummary {
     snapshot_param_map?: Record<string, string>;
     param_map?: Record<string, string>;
   }>;
+}
+
+export interface DiffToken {
+  kind: "equal" | "removed" | "added";
+  value: string;
+}
+
+export interface SchemaDiff {
+  changed_fields: string[];
+  description_diff: DiffToken[] | null;
+  field_diffs: Array<{
+    field: string;
+    pinned: unknown;
+    incoming: unknown;
+  }>;
+  suspicious_flags: string[];
+}
+
+export interface ToolFingerprint {
+  server: string;
+  tool_name: string;
+  sha256: string;
+  pinned_at: string;
+  approved_by: string;
+  schema_snapshot: Record<string, unknown>;
+}
+
+export interface SchemaAlertRecord {
+  id: string;
+  server_name: string;
+  tool_name: string;
+  alert_type: "RUG_PULL" | "UNPINNED";
+  pinned_hash: string | null;
+  incoming_hash: string;
+  pinned_schema_json: Record<string, unknown> | null;
+  incoming_schema_json: Record<string, unknown>;
+  diff_json: SchemaDiff;
+  status: "BLOCKED" | "APPROVED" | "DISMISSED";
+  receipt_id: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface StrippedToolRecord {
+  server: string;
+  tool_name: string;
+  lane: string;
+  reason: string;
+}
+
+export interface LockfileOverview {
+  lockfile_path: string;
+  enforcement: "strict" | "warn" | "disabled";
+  block_mode: "quarantine_tool" | "block_all";
+  strip_l3_from_discovery: boolean;
+  status: "LOCKED" | "RUG_PULL_QUARANTINED";
+  pinned_tools: ToolFingerprint[];
+  tool_lanes: Record<string, string>;
+  alerts: SchemaAlertRecord[];
+  stripped_l3_tools: StrippedToolRecord[];
+  receipts_by_id: Record<string, Receipt>;
 }
 
 export interface DemoStateSnapshot {

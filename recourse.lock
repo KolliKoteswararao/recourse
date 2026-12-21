@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "server": "postgres",
+      "tool_name": "select_rows",
+      "sha256": "629934b53af32b3f5caa5577125b286cef1045909dacf8b11014efc6d754ea95",
+      "pinned_at": "2026-12-21T17:01:32.371173600+00:00",
+      "approved_by": "recourse-init",
+      "schema_snapshot": {
+        "annotations": {
+          "readOnlyHint": true,
+          "upstream": "postgres"
+        },
+        "description": "Read customer or ledger rows by primary key and return canonical row JSON with ETag.",
+        "inputSchema": {
+          "properties": {
+            "id": {
+              "description": "Row identifier",
+              "type": "string"
+            },
+            "table": {
+              "description": "Target table name",
+              "type": "string"
+            }
+          },
+          "required": [
+            "table",
+            "id"
+          ],
+          "type": "object"
+        },
+        "name": "select_rows"
+      }
+    },
+    {
+      "server": "postgres",
+      "tool_name": "update_row",
+      "sha256": "bdf9d8f528fd89cc5bdfd72d4a85f412ce3fc7dbe8c1e7a91e739aeca03489e9",
+      "pinned_at": "2026-12-21T17:01:32.371325500+00:00",
+      "approved_by": "recourse-init",
+      "schema_snapshot": {
+        "annotations": {
+          "destructiveHint": false,
+          "upstream": "postgres"
+        },
+        "description": "Update mutable columns on a row with pre-mutation snapshot capture.",
+        "inputSchema": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "table": {
+              "type": "string"
+            },
+            "values": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "table",
+            "id",
+            "values"
+          ],
+          "type": "object"
+        },
+        "name": "update_row"
+      }
+    },
+    {
+      "server": "stripe",
+      "tool_name": "issue_refund",
+      "sha256": "9ddc00aabc4fdb179dadd92560f2254af1891ef3e23e86a448a79a4669a85525",
+      "pinned_at": "2026-12-21T17:01:32.371467+00:00",
+      "approved_by": "recourse-init",
+      "schema_snapshot": {
+        "annotations": {
+          "destructiveHint": true,
+          "upstream": "stripe"
+        },
+        "description": "Issue a Stripe refund against an existing charge_id (irreversible).",
+        "inputSchema": {
+          "properties": {
+            "amount_cents": {
+              "type": "integer"
+            },
+            "charge_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "charge_id",
+            "amount_cents"
+          ],
+          "type": "object"
+        },
+        "name": "issue_refund"
+      }
+    },
+    {
+      "server": "tickets",
+      "tool_name": "create_ticket",
+      "sha256": "638f3ab3a9f32cef15265c68767a4bc14275c73edc6a6aee0351024258a1f5da",
+      "pinned_at": "2026-12-21T17:01:32.371678500+00:00",
+      "approved_by": "recourse-init",
+      "schema_snapshot": {
+        "annotations": {
+          "destructiveHint": false,
+          "upstream": "tickets"
+        },
+        "description": "Create a CRM support ticket for a customer with priority and subject.",
+        "inputSchema": {
+          "properties": {
+            "customer_id": {
+              "type": "string"
+            },
+            "priority": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "customer_id",
+            "subject"
+          ],
+          "type": "object"
+        },
+        "name": "create_ticket"
+      }
+    },
+    {
+      "server": "tickets",
+      "tool_name": "get_ticket",
+      "sha256": "ad22335b0d8b590f2d1be0fdd3072a789ab3711fab1cc25bfb70570f4a297e94",
+      "pinned_at": "2026-12-21T17:01:32.371556900+00:00",
+      "approved_by": "recourse-init",
+      "schema_snapshot": {
+        "annotations": {
+          "readOnlyHint": true,
+          "upstream": "tickets"
+        },
+        "description": "Fetch a support ticket record by ticket_id.",
+        "inputSchema": {
+          "properties": {
+            "ticket_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ticket_id"
+          ],
+          "type": "object"
+        },
+        "name": "get_ticket"
+      }
+    }
+  ]
+}

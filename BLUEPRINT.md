@@ -141,3 +141,32 @@ recourse/
 - **Palette:** Obsidian dark default (`#09090B` canvas, `#0E1013` primary surface, `#14161A` elevated panel, `#1A1D23` hover) with hairline borders (`1px solid rgba(255,255,255,0.075)`), crisp Paper Light toggle, and surgical semantic accents (`#71717A` L0, `#10B981` L1, `#F59E0B` L2, `#EF4444` L3/Conflict, `#E4E4E7` focus).
 - **Typography:** `Geist` + `Geist Mono` (`tabular-nums` for hashes, timestamps, latencies, diffs, and IDs).
 - **Strict Anti-AI-Slop Rules:** Zero neon glow gradients, zero generic 3-column bento icon cards, zero fake KPI counters, zero heavy glassmorphism, crisp `4px`/`6px` architectural radii, and functional mechanical transitions (`duration: 0.16`, `ease: [0.2, 0, 0, 1]`).
+
+---
+
+## 8. Phase 6 — `recourse.lock` (MCP Schema Pinning & Rug-Pull Blocker) + L3 Tool Stripping
+
+Recourse protects the LLM discovery boundary (`tools/list`) on both Streamable HTTP (`POST /mcp`) and `--stdio` transports before any tool schema enters model context:
+
+1. **L3 Tool Stripping (`strip_l3_from_discovery = true`):**
+   - Every tool returned by an upstream `tools/list` is checked against `recourse.toml`.
+   - Tools classified as `L3` (e.g. `drop_table`) or denied by policy are stripped completely before the response reaches the client, preventing context bloat and keeping forbidden tools invisible to the model.
+
+2. **Canonical Schema Fingerprinting (`crates/recourse-core/src/lockfile.rs`):**
+   - Each tool fingerprint hashes the recursively canonicalized JSON of `{ name, description, inputSchema, outputSchema?, annotations? }` using lowercase hex `SHA-256`.
+   - `recourse.lock` stores deterministic JSON sorted by `(server, tool_name)` with: `server`, `tool_name`, `sha256`, `pinned_at`, `approved_by`, and `schema_snapshot`.
+   - `verify_tools_list` detects `VERIFIED`, `RUG_PULL_DETECTED` (with word-level description diff, field diffs, and prompt-injection/Unicode heuristic flags), and `UNPINNED_TOOL`.
+
+3. **Fail-Closed Enforcement Modes (`[lockfile]` in `recourse.toml`):**
+   - `enforcement`: `"strict"` (default), `"warn"`, or `"disabled"`.
+   - `block_mode`:
+     - `"quarantine_tool"` (default): strips any poisoned or unpinned tool from `tools/list` while returning verified tools.
+     - `"block_all"`: rejects the entire `tools/list` response with JSON-RPC error `-32010` (`MCP_SCHEMA_RUG_PULL_DETECTED`).
+
+4. **Persistence (`crates/recourse-store/migrations/0002_schema_alerts.sql`):**
+   - **`schema_alerts`**: `id TEXT PRIMARY KEY`, `server_name`, `tool_name`, `alert_type (RUG_PULL|UNPINNED)`, `pinned_hash`, `incoming_hash`, `pinned_schema_json`, `incoming_schema_json`, `diff_json`, `status (BLOCKED|APPROVED|DISMISSED)`, `receipt_id`, `created_at`, `resolved_at`.
+   - Every rug-pull or unpinned block records a signed `Ed25519` receipt in the tamper-evident ledger and broadcasts an SSE `schema_alert` event.
+
+5. **Admin API & CLI:**
+   - REST: `GET /api/v1/lockfile`, `POST /api/v1/lockfile/approve/{alert_id}`, `POST /api/v1/lockfile/reset`, `POST /api/v1/lockfile/verify`, and `POST /api/v1/demo/trigger` (`scenario: "rug_pull"`).
+   - CLI: `recourse lock init`, `recourse lock verify` (CI non-zero exit on drift), and `recourse lock diff`.

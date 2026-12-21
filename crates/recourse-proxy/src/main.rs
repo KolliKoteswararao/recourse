@@ -61,6 +61,32 @@ enum Commands {
         #[command(subcommand)]
         action: StageAction,
     },
+    /// Manage recourse.lock MCP tool schema pinning
+    Lock {
+        #[command(subcommand)]
+        action: LockAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LockAction {
+    /// Fetch allowed tools from configured upstreams and write recourse.lock
+    Init {
+        #[arg(long, default_value = "recourse.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "cli")]
+        approved_by: String,
+    },
+    /// Verify live upstream tools/list schemas against recourse.lock (exits non-zero on drift)
+    Verify {
+        #[arg(long, default_value = "recourse.toml")]
+        config: PathBuf,
+    },
+    /// Print diffs for currently blocked rug-pull / unpinned schema alerts
+    Diff {
+        #[arg(long, default_value = "recourse.toml")]
+        config: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -227,6 +253,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let engine = ProxyEngine::new(cfg, store, receipt_engine, None);
                 let res = engine.reject_staged(&tx_id, reason.as_deref()).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
+        Commands::Lock { action } => match action {
+            LockAction::Init {
+                config,
+                approved_by,
+            } => {
+                let cfg = RecourseConfig::from_file(&config)?;
+                let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
+                let receipt_engine =
+                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                let demo = if cfg
+                    .upstreams
+                    .values()
+                    .any(|u| u.endpoint.contains("/demo-upstream/"))
+                {
+                    Some(
+                        DemoUpstream::connect("sqlite://recourse_demo_upstream.db?mode=rwc")
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let engine = ProxyEngine::new(cfg.clone(), store, receipt_engine, demo);
+                let lf = engine.init_lockfile(&approved_by).await?;
+                println!(
+                    "Pinned {} allowed tool(s) to {}",
+                    lf.tools.len(),
+                    cfg.lockfile.path
+                );
+                for t in &lf.tools {
+                    println!("  {:<10} {:<16} {}", t.server, t.tool_name, &t.sha256[..16]);
+                }
+            }
+            LockAction::Verify { config } => {
+                let cfg = RecourseConfig::from_file(&config)?;
+                let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
+                let receipt_engine =
+                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                let demo = if cfg
+                    .upstreams
+                    .values()
+                    .any(|u| u.endpoint.contains("/demo-upstream/"))
+                {
+                    Some(
+                        DemoUpstream::connect("sqlite://recourse_demo_upstream.db?mode=rwc")
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let engine = ProxyEngine::new(cfg, store, receipt_engine, demo);
+                let report = engine.verify_lockfile_live().await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !report.valid {
+                    std::process::exit(1);
+                }
+            }
+            LockAction::Diff { config } => {
+                let cfg = RecourseConfig::from_file(&config)?;
+                let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
+                let alerts = store.list_schema_alerts(50).await?;
+                let blocked: Vec<_> = alerts
+                    .into_iter()
+                    .filter(|a| a.status == recourse_store::AlertStatus::Blocked)
+                    .collect();
+                if blocked.is_empty() {
+                    println!("No active rug-pull or unpinned schema alerts.");
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&blocked)?);
+                }
             }
         },
     }

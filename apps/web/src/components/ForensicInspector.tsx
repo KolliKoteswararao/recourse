@@ -85,14 +85,23 @@ export function ForensicInspector({
     useState<BrowserVerificationResult | null>(null);
   const [verifying, setVerifying] = useState(false);
 
+  const rollbackInfo = useMemo(() => {
+    if (!tx?.after_result_json) return null;
+    const nested = tx.after_result_json.rollback as
+      | Record<string, unknown>
+      | undefined;
+    if (nested && typeof nested === "object") return nested;
+    if (tx.after_result_json.rolled_back === true) return tx.after_result_json;
+    return null;
+  }, [tx]);
+
   const diffLines = useMemo(() => {
-    if (!tx) return [];
+    if (!tx || tx.lane === "L0") return [];
     const beforeState =
-      tx.before_snapshot_json?.row ??
-      tx.before_snapshot_json ??
-      (tx.lane === "L0" ? null : {});
+      tx.before_snapshot_json?.row ?? tx.before_snapshot_json ?? {};
     const afterState =
       tx.after_result_json?.row ??
+      tx.after_result_json?.ticket ??
       tx.after_result_json?.live_state ??
       tx.after_result_json ??
       tx.request_json;
@@ -150,7 +159,7 @@ export function ForensicInspector({
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-[var(--border-hairline)] px-2">
+      <div className="flex border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2">
         {(
           [
             { id: "diff", label: "Diff" },
@@ -162,10 +171,10 @@ export function ForensicInspector({
             key={item.id}
             type="button"
             onClick={() => setTab(item.id)}
-            className={`border-b-2 px-3 py-2 text-[12px] font-medium transition-colors ${
+            className={`relative border-b-2 px-3.5 py-2.5 text-[12px] font-medium transition-colors ${
               tab === item.id
-                ? "border-[var(--focus-ring)] text-[var(--text-primary)]"
-                : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                ? "border-[var(--focus-ring)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
             }`}
           >
             {item.label}
@@ -191,45 +200,94 @@ export function ForensicInspector({
             )}
 
             <div>
-              <div className="mb-1.5 flex items-center justify-between">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                  State Delta (Before / After)
+                  {tx.lane === "L0"
+                    ? "Captured Read Snapshot (ETag)"
+                    : "State Delta (Before / After)"}
                 </span>
                 {tx.resource_key && (
-                  <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                  <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
                     {tx.resource_key}
                   </span>
                 )}
               </div>
-              <div className="overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-mono text-[12px]">
-                {diffLines.map((line, idx) => (
-                  <div
-                    key={idx}
-                    className={`flex items-start px-2 py-0.5 tabular-nums ${
-                      line.kind === "removed"
-                        ? "bg-[#EF4444]/12 text-[#EF4444]"
-                        : line.kind === "added"
-                        ? "bg-[#10B981]/12 text-[#10B981]"
-                        : "text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    <span className="w-7 shrink-0 select-none text-[11px] text-[var(--text-muted)]">
-                      {line.lineNo}
-                    </span>
-                    <span className="w-4 shrink-0 select-none">
-                      {line.kind === "removed"
-                        ? "-"
-                        : line.kind === "added"
-                        ? "+"
-                        : " "}
-                    </span>
-                    <span className="whitespace-pre-wrap break-all">
-                      {line.text}
-                    </span>
-                  </div>
-                ))}
-              </div>
+
+              {tx.lane === "L0" ? (
+                <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                  {tx.resource_etag && (
+                    <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2 font-mono text-[10.5px]">
+                      <span className="truncate text-[var(--text-secondary)]">
+                        <span className="text-[var(--text-muted)]">etag: </span>
+                        {tx.resource_etag}
+                      </span>
+                      <CopyButton value={tx.resource_etag} />
+                    </div>
+                  )}
+                  <CodeBlock
+                    code={JSON.stringify(
+                      tx.after_result_json?.row ??
+                        tx.after_result_json?.ticket ??
+                        tx.after_result_json ??
+                        {},
+                      null,
+                      2
+                    )}
+                    lang="json"
+                  />
+                </div>
+              ) : (
+                <div className="overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-mono text-[12px]">
+                  {diffLines.map((line, idx) => (
+                    <div
+                      key={idx}
+                      className={`flex items-start px-2 py-0.5 tabular-nums ${
+                        line.kind === "removed"
+                          ? "bg-[#EF4444]/12 text-[#EF4444]"
+                          : line.kind === "added"
+                          ? "bg-[#10B981]/12 text-[#10B981]"
+                          : "text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      <span className="w-7 shrink-0 select-none text-[11px] text-[var(--text-muted)]">
+                        {line.lineNo}
+                      </span>
+                      <span className="w-4 shrink-0 select-none">
+                        {line.kind === "removed"
+                          ? "-"
+                          : line.kind === "added"
+                          ? "+"
+                          : " "}
+                      </span>
+                      <span className="whitespace-pre-wrap break-all">
+                        {line.text}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
+
+            {tx.status === "ROLLED_BACK" && rollbackInfo && (
+              <div className="rounded-[4px] border border-[#10B981]/30 bg-[#10B981]/8 p-3">
+                <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-[#10B981]">
+                  <span>LIFO Rollback Restoration</span>
+                  <span>
+                    undo: {String(rollbackInfo.undo_tool ?? "compensator")}
+                  </span>
+                </div>
+                <div className="mt-2">
+                  <CodeBlock
+                    code={JSON.stringify(
+                      rollbackInfo.undo_result ?? rollbackInfo,
+                      null,
+                      2
+                    )}
+                    lang="json"
+                  />
+                </div>
+              </div>
+            )}
 
             <div>
               <div className="mb-1.5 flex items-center justify-between">

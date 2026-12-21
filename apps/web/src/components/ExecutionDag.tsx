@@ -25,7 +25,7 @@ function TransactionNode({ data }: NodeProps<Node<TxNodeData>>) {
   const { tx, selected } = data;
   return (
     <div
-      className={`min-w-[230px] rounded-[6px] border px-3 py-2 transition-colors ${
+      className={`min-w-[276px] rounded-[6px] border px-3 py-2 transition-colors ${
         selected
           ? "border-[var(--focus-ring)] bg-[var(--bg-hover)]"
           : "border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
@@ -89,7 +89,7 @@ export function ExecutionDag({
       id: tx.id,
       type: "txNode",
       position: {
-        x: tx.lane === "L2" ? 310 : tx.lane === "L3" ? 310 : 40,
+        x: tx.lane === "L2" ? 360 : tx.lane === "L3" ? 360 : 40,
         y: idx * 116 + 24,
       },
       data: {

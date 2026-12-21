@@ -106,6 +106,87 @@ pub struct NewPendingTx {
     pub resource_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AlertType {
+    RugPull,
+    Unpinned,
+}
+
+impl AlertType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RugPull => "RUG_PULL",
+            Self::Unpinned => "UNPINNED",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "RUG_PULL" => Some(Self::RugPull),
+            "UNPINNED" => Some(Self::Unpinned),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AlertStatus {
+    Blocked,
+    Approved,
+    Dismissed,
+}
+
+impl AlertStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Blocked => "BLOCKED",
+            Self::Approved => "APPROVED",
+            Self::Dismissed => "DISMISSED",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "BLOCKED" => Some(Self::Blocked),
+            "APPROVED" => Some(Self::Approved),
+            "DISMISSED" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaAlertRecord {
+    pub id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub alert_type: AlertType,
+    pub pinned_hash: Option<String>,
+    pub incoming_hash: String,
+    pub pinned_schema_json: Option<Value>,
+    pub incoming_schema_json: Value,
+    pub diff_json: Value,
+    pub status: AlertStatus,
+    pub receipt_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSchemaAlert {
+    pub server_name: String,
+    pub tool_name: String,
+    pub alert_type: AlertType,
+    pub pinned_hash: Option<String>,
+    pub incoming_hash: String,
+    pub pinned_schema_json: Option<Value>,
+    pub incoming_schema_json: Value,
+    pub diff_json: Value,
+    pub receipt_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FinalizeTx {
     pub tx_id: String,
@@ -698,6 +779,178 @@ impl RecourseStore {
             verification,
         }))
     }
+
+    pub async fn get_receipt_by_id(&self, receipt_id: &str) -> Result<Option<Receipt>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, tx_id, run_id, seq_no, policy_hash, prev_hash, payload_hash,
+                    signature_ed25519, public_key, created_at
+             FROM receipts WHERE id = ?",
+        )
+        .bind(receipt_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(row_to_receipt).transpose()
+    }
+
+    pub async fn insert_schema_alert(
+        &self,
+        input: NewSchemaAlert,
+    ) -> Result<SchemaAlertRecord, StoreError> {
+        let id = format!("alrt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let pinned_str = input
+            .pinned_schema_json
+            .as_ref()
+            .map(canonical_json_string);
+        let incoming_str = canonical_json_string(&input.incoming_schema_json);
+        let diff_str = canonical_json_string(&input.diff_json);
+
+        sqlx::query(
+            "INSERT INTO schema_alerts
+             (id, server_name, tool_name, alert_type, pinned_hash, incoming_hash,
+              pinned_schema_json, incoming_schema_json, diff_json, status, receipt_id, created_at, resolved_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'BLOCKED', ?, ?, NULL)",
+        )
+        .bind(&id)
+        .bind(&input.server_name)
+        .bind(&input.tool_name)
+        .bind(input.alert_type.as_str())
+        .bind(&input.pinned_hash)
+        .bind(&input.incoming_hash)
+        .bind(&pinned_str)
+        .bind(&incoming_str)
+        .bind(&diff_str)
+        .bind(&input.receipt_id)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(SchemaAlertRecord {
+            id,
+            server_name: input.server_name,
+            tool_name: input.tool_name,
+            alert_type: input.alert_type,
+            pinned_hash: input.pinned_hash,
+            incoming_hash: input.incoming_hash,
+            pinned_schema_json: input.pinned_schema_json,
+            incoming_schema_json: input.incoming_schema_json,
+            diff_json: input.diff_json,
+            status: AlertStatus::Blocked,
+            receipt_id: input.receipt_id,
+            created_at: now,
+            resolved_at: None,
+        })
+    }
+
+    pub async fn find_active_alert_by_hash(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        incoming_hash: &str,
+    ) -> Result<Option<SchemaAlertRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, server_name, tool_name, alert_type, pinned_hash, incoming_hash,
+                    pinned_schema_json, incoming_schema_json, diff_json, status, receipt_id, created_at, resolved_at
+             FROM schema_alerts
+             WHERE server_name = ? AND tool_name = ? AND incoming_hash = ? AND status = 'BLOCKED'
+             LIMIT 1",
+        )
+        .bind(server_name)
+        .bind(tool_name)
+        .bind(incoming_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_schema_alert).transpose()
+    }
+
+    pub async fn get_schema_alert(
+        &self,
+        alert_id: &str,
+    ) -> Result<Option<SchemaAlertRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, server_name, tool_name, alert_type, pinned_hash, incoming_hash,
+                    pinned_schema_json, incoming_schema_json, diff_json, status, receipt_id, created_at, resolved_at
+             FROM schema_alerts WHERE id = ?",
+        )
+        .bind(alert_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_schema_alert).transpose()
+    }
+
+    pub async fn list_schema_alerts(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<SchemaAlertRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, server_name, tool_name, alert_type, pinned_hash, incoming_hash,
+                    pinned_schema_json, incoming_schema_json, diff_json, status, receipt_id, created_at, resolved_at
+             FROM schema_alerts ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_schema_alert).collect()
+    }
+
+    pub async fn resolve_schema_alert(
+        &self,
+        alert_id: &str,
+        status: AlertStatus,
+    ) -> Result<SchemaAlertRecord, StoreError> {
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE schema_alerts SET status = ?, resolved_at = ? WHERE id = ?",
+        )
+        .bind(status.as_str())
+        .bind(&now_str)
+        .bind(alert_id)
+        .execute(&self.pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("schema alert `{alert_id}`")));
+        }
+        self.get_schema_alert(alert_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("schema alert `{alert_id}`")))
+    }
+
+    pub async fn dismiss_active_schema_alerts(&self) -> Result<u64, StoreError> {
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE schema_alerts SET status = 'DISMISSED', resolved_at = ? WHERE status = 'BLOCKED'",
+        )
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn clear_demo_records(&self) -> Result<(), StoreError> {
+        let mut db_tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM schema_alerts")
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM read_snapshots")
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM receipts")
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM transactions")
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM runs")
+            .execute(&mut *db_tx)
+            .await?;
+        db_tx.commit().await?;
+        Ok(())
+    }
 }
 
 async fn insert_chained_receipt(
@@ -828,6 +1081,36 @@ fn row_to_snapshot(row: sqlx::sqlite::SqliteRow) -> Result<ReadSnapshotRecord, S
         resource_key: row.get("resource_key"),
         etag_hash: row.get("etag_hash"),
         captured_at: parse_dt(&captured_str)?,
+    })
+}
+
+fn row_to_schema_alert(row: sqlx::sqlite::SqliteRow) -> Result<SchemaAlertRecord, StoreError> {
+    let alert_type_str: String = row.get("alert_type");
+    let status_str: String = row.get("status");
+    let pinned_schema_str: Option<String> = row.get("pinned_schema_json");
+    let incoming_schema_str: String = row.get("incoming_schema_json");
+    let diff_str: String = row.get("diff_json");
+    let created_str: String = row.get("created_at");
+    let resolved_str: Option<String> = row.get("resolved_at");
+
+    Ok(SchemaAlertRecord {
+        id: row.get("id"),
+        server_name: row.get("server_name"),
+        tool_name: row.get("tool_name"),
+        alert_type: AlertType::parse(&alert_type_str)
+            .ok_or(StoreError::InvalidEnum(alert_type_str))?,
+        pinned_hash: row.get("pinned_hash"),
+        incoming_hash: row.get("incoming_hash"),
+        pinned_schema_json: pinned_schema_str
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+        incoming_schema_json: serde_json::from_str(&incoming_schema_str)?,
+        diff_json: serde_json::from_str(&diff_str)?,
+        status: AlertStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
+        receipt_id: row.get("receipt_id"),
+        created_at: parse_dt(&created_str)?,
+        resolved_at: resolved_str.as_deref().map(parse_dt).transpose()?,
     })
 }
 

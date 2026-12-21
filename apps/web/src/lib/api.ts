@@ -1,10 +1,12 @@
 import type {
   DemoScenario,
   DemoStateSnapshot,
+  LockfileOverview,
   PolicySummary,
   RollbackReport,
   RunDetail,
   RunRecord,
+  SchemaAlertRecord,
   TransactionRecord,
   VerificationReport,
 } from "./types";
@@ -104,8 +106,51 @@ export async function triggerDemoOnProxy(scenario: DemoScenario) {
   });
 }
 
+export async function resetDemoOnProxy(clearRuns = false) {
+  return fetchJson<{ reset: boolean; cleared_runs: boolean }>(
+    "/api/v1/demo/reset",
+    {
+      method: "POST",
+      body: JSON.stringify({ clear_runs: clearRuns }),
+    }
+  );
+}
+
 export async function fetchDemoState() {
   return fetchJson<DemoStateSnapshot>("/api/v1/demo/state");
+}
+
+export async function fetchLockfile() {
+  return fetchJson<LockfileOverview>("/api/v1/lockfile");
+}
+
+export async function approveSchemaAlertOnProxy(
+  alertId: string,
+  approvedBy = "control-plane-operator"
+) {
+  return fetchJson<{ alert: SchemaAlertRecord }>(
+    `/api/v1/lockfile/approve/${encodeURIComponent(alertId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ approved_by: approvedBy }),
+    }
+  );
+}
+
+export async function resetLockfileOnProxy() {
+  return fetchJson<{ reset: boolean; dismissed_alerts: number }>(
+    "/api/v1/lockfile/reset",
+    { method: "POST", body: "{}" }
+  );
+}
+
+export async function verifyLockfileOnProxy() {
+  return fetchJson<{
+    valid: boolean;
+    verified_count: number;
+    rug_pull_count: number;
+    unpinned_count: number;
+  }>("/api/v1/lockfile/verify", { method: "POST", body: "{}" });
 }
 
 export function subscribeProxyEvents(onEvent: () => void): () => void {
@@ -117,6 +162,8 @@ export function subscribeProxyEvents(onEvent: () => void): () => void {
   es.addEventListener("tx_blocked", handler);
   es.addEventListener("tx_resolved", handler);
   es.addEventListener("rollback_completed", handler);
+  es.addEventListener("schema_alert", handler);
+  es.addEventListener("schema_lock_updated", handler);
   return () => {
     es.close();
   };

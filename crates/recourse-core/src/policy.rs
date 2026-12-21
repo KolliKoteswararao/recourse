@@ -20,6 +20,8 @@ pub enum PolicyError {
 pub struct RecourseConfig {
     pub version: u32,
     pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub lockfile: LockfileConfig,
     pub blast_radius: BlastRadiusConfig,
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -27,6 +29,60 @@ pub struct RecourseConfig {
     pub rules: Vec<RuleConfig>,
     #[serde(default)]
     pub compensators: Vec<CompensatorConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockEnforcement {
+    Strict,
+    Warn,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockBlockMode {
+    QuarantineTool,
+    BlockAll,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockfileConfig {
+    #[serde(default = "default_lockfile_path")]
+    pub path: String,
+    #[serde(default = "default_lock_enforcement")]
+    pub enforcement: LockEnforcement,
+    #[serde(default = "default_lock_block_mode")]
+    pub block_mode: LockBlockMode,
+    #[serde(default = "default_true")]
+    pub strip_l3_from_discovery: bool,
+}
+
+impl Default for LockfileConfig {
+    fn default() -> Self {
+        Self {
+            path: default_lockfile_path(),
+            enforcement: default_lock_enforcement(),
+            block_mode: default_lock_block_mode(),
+            strip_l3_from_discovery: true,
+        }
+    }
+}
+
+fn default_lockfile_path() -> String {
+    "recourse.lock".to_string()
+}
+
+fn default_lock_enforcement() -> LockEnforcement {
+    LockEnforcement::Strict
+}
+
+fn default_lock_block_mode() -> LockBlockMode {
+    LockBlockMode::QuarantineTool
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +219,7 @@ impl RecourseConfig {
     pub fn policy_hash(&self) -> String {
         let canonical_policy = json!({
             "version": self.version,
+            "lockfile": self.lockfile,
             "blast_radius": self.blast_radius,
             "upstreams": self.upstreams,
             "rules": self.rules,
@@ -176,6 +233,7 @@ impl RecourseConfig {
         json!({
             "version": self.version,
             "policy_hash": self.policy_hash(),
+            "lockfile": self.lockfile,
             "blast_radius": self.blast_radius,
             "upstreams": self.upstreams,
             "rules": self.rules,
@@ -617,6 +675,10 @@ values = "$.before.row"
         let raw = include_str!("../../../recourse.toml");
         let cfg = RecourseConfig::from_toml_str(raw).expect("root recourse.toml must parse cleanly");
         assert_eq!(cfg.blast_radius.max_spend_cents_per_run, 50000);
+        assert_eq!(cfg.lockfile.path, "recourse.lock");
+        assert_eq!(cfg.lockfile.enforcement, LockEnforcement::Strict);
+        assert_eq!(cfg.lockfile.block_mode, LockBlockMode::QuarantineTool);
+        assert!(cfg.lockfile.strip_l3_from_discovery);
         let classifier = LaneClassifier::new(cfg);
         assert!(matches!(
             classifier.classify("select_rows", &json!({ "table": "customers", "id": "c1" }), 0, 0, 0),

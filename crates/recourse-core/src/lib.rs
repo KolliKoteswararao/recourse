@@ -3,6 +3,7 @@ use std::fmt;
 
 pub mod guard;
 pub mod hash;
+pub mod lockfile;
 pub mod policy;
 pub mod receipt;
 
@@ -11,9 +12,16 @@ pub use hash::{
     canonical_json_string, canonical_sha256_hex, canonicalize_json, extract_json_path,
     render_template, sha256_hex,
 };
+pub use lockfile::{
+    DiffToken, DiffTokenKind, FieldDiff, LockVerificationReport, Lockfile, LockfileError,
+    McpTool, SchemaDiff, ToolFingerprint, ToolVerificationItem, ToolVerificationStatus,
+    compute_schema_diff, detect_suspicious_markers, verify_multi_server_tools_list,
+    verify_tools_list, word_diff,
+};
 pub use policy::{
     BlastRadiusConfig, BlockCode, CompensatorConfig, CompensatorSpec, LaneClassifier,
-    LaneDecision, PolicyError, ProxyConfig, RecourseConfig, RuleConfig, UpstreamConfig,
+    LaneDecision, LockBlockMode, LockEnforcement, LockfileConfig, PolicyError, ProxyConfig,
+    RecourseConfig, RuleConfig, UpstreamConfig,
 };
 pub use receipt::{
     GENESIS_HASH, Receipt, ReceiptEngine, ReceiptError, ReceiptVerificationInput,

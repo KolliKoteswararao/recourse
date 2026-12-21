@@ -1,4 +1,4 @@
-use crate::demo::DemoUpstream;
+use crate::demo::{DEFAULT_RUG_PULL_INJECTION, DemoUpstream};
 use async_trait::async_trait;
 use recourse_compensator::{
     CompensatorEngine, CompensatorError, RollbackReport, StagingDecisionResult, UpstreamCallResult,
@@ -6,15 +6,23 @@ use recourse_compensator::{
 };
 use recourse_core::{
     BlockCode, ConcurrencyError, ConcurrencyGuard, Lane, LaneClassifier, LaneDecision,
-    ReceiptEngine, RecourseConfig, RunStatus, TxStatus,
+    LockBlockMode, LockEnforcement, LockVerificationReport, Lockfile, LockfileError, McpTool,
+    Receipt, ReceiptEngine, RecourseConfig, RunStatus, ToolFingerprint, ToolVerificationStatus,
+    TxStatus, verify_multi_server_tools_list,
 };
-use recourse_store::{FinalizeTx, NewPendingTx, RecourseStore, StoreError, TransactionRecord};
+use recourse_store::{
+    AlertStatus, AlertType, FinalizeTx, NewPendingTx, NewSchemaAlert, RecourseStore,
+    SchemaAlertRecord, StoreError, TransactionRecord,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock, broadcast};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -23,6 +31,8 @@ pub enum ProxyError {
     Store(#[from] StoreError),
     #[error("compensator error: {0}")]
     Compensator(#[from] CompensatorError),
+    #[error("lockfile error: {0}")]
+    Lockfile(#[from] LockfileError),
     #[error("demo upstream not enabled")]
     DemoDisabled,
     #[error("demo upstream error: {0}")]
@@ -87,6 +97,29 @@ pub enum DemoScenario {
     Standard,
     HumanConflict,
     RaceCondition,
+    RugPull,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrippedToolRecord {
+    pub server: String,
+    pub tool_name: String,
+    pub lane: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockfileOverview {
+    pub lockfile_path: String,
+    pub enforcement: LockEnforcement,
+    pub block_mode: LockBlockMode,
+    pub strip_l3_from_discovery: bool,
+    pub status: String,
+    pub pinned_tools: Vec<ToolFingerprint>,
+    pub tool_lanes: BTreeMap<String, String>,
+    pub alerts: Vec<SchemaAlertRecord>,
+    pub stripped_l3_tools: Vec<StrippedToolRecord>,
+    pub receipts_by_id: BTreeMap<String, Receipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +255,70 @@ impl HttpAndDemoDispatcher {
             etag,
         })
     }
+
+    async fn list_tools_http_jsonrpc(
+        &self,
+        upstream: &str,
+    ) -> Result<Vec<McpTool>, UpstreamDispatchError> {
+        let cfg = self.config.upstreams.get(upstream).ok_or_else(|| {
+            UpstreamDispatchError::Transport(format!("unknown upstream `{upstream}`"))
+        })?;
+        let rpc_body = json!({
+            "jsonrpc": "2.0",
+            "id": format!("list_{}", Uuid::new_v4().simple()),
+            "method": "tools/list",
+            "params": {}
+        });
+        let mut req = self
+            .http
+            .post(&cfg.endpoint)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Method", "tools/list")
+            .json(&rpc_body);
+        if let Some(env_name) = &cfg.auth_header_env
+            && let Ok(token) = std::env::var(env_name)
+            && !token.is_empty()
+        {
+            req = req.bearer_auth(token);
+        }
+        let resp = tokio::time::timeout(self.timeout, req.send())
+            .await
+            .map_err(|_| {
+                UpstreamDispatchError::Timeout(format!(
+                    "upstream `{upstream}` tools/list exceeded {}ms timeout",
+                    self.timeout.as_millis()
+                ))
+            })?
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let tools_val = payload
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        serde_json::from_value(tools_val)
+            .map_err(|e| UpstreamDispatchError::Transport(format!("invalid tools/list schema: {e}")))
+    }
+
+    pub async fn fetch_upstream_tools(
+        &self,
+        upstream: &str,
+    ) -> Result<Vec<McpTool>, UpstreamDispatchError> {
+        if let Some(demo) = &self.demo
+            && let Some(service) = self.demo_service_for(upstream)
+            && self
+                .config
+                .upstreams
+                .get(upstream)
+                .is_some_and(|u| u.endpoint.contains("/demo-upstream/"))
+        {
+            return Ok(demo.list_tools_for_service(service).await);
+        }
+        self.list_tools_http_jsonrpc(upstream).await
+    }
 }
 
 #[async_trait]
@@ -267,8 +364,12 @@ pub struct ProxyEngine {
     pub receipt_engine: ReceiptEngine,
     pub compensator: CompensatorEngine,
     pub dispatcher: Arc<dyn UpstreamDispatcher>,
+    pub http_dispatcher: Option<HttpAndDemoDispatcher>,
     pub demo: Option<DemoUpstream>,
     pub events_tx: broadcast::Sender<ProxyEvent>,
+    pub lockfile: Arc<RwLock<Lockfile>>,
+    pub lockfile_path: PathBuf,
+    pub last_stripped_l3: Arc<RwLock<Vec<StrippedToolRecord>>>,
 }
 
 impl ProxyEngine {
@@ -278,13 +379,43 @@ impl ProxyEngine {
         receipt_engine: ReceiptEngine,
         demo: Option<DemoUpstream>,
     ) -> Self {
+        let lockfile_path = PathBuf::from(&config.lockfile.path);
+        Self::new_with_lockfile_path(config, store, receipt_engine, demo, lockfile_path)
+    }
+
+    pub fn new_with_lockfile_path(
+        config: RecourseConfig,
+        store: RecourseStore,
+        receipt_engine: ReceiptEngine,
+        demo: Option<DemoUpstream>,
+        lockfile_path: PathBuf,
+    ) -> Self {
         let classifier = LaneClassifier::new(config.clone());
-        let dispatcher: Arc<dyn UpstreamDispatcher> = Arc::new(HttpAndDemoDispatcher::new(
-            config.clone(),
-            demo.clone(),
-            Duration::from_secs(10),
-        ));
-        Self::with_dispatcher(config, store, receipt_engine, demo, dispatcher, classifier)
+        let http_disp =
+            HttpAndDemoDispatcher::new(config.clone(), demo.clone(), Duration::from_secs(10));
+        let dispatcher: Arc<dyn UpstreamDispatcher> = Arc::new(http_disp.clone());
+        let lockfile = if lockfile_path.exists() {
+            Lockfile::from_file(&lockfile_path).unwrap_or_else(|_| Lockfile::new())
+        } else {
+            Lockfile::new()
+        };
+        let compensator =
+            CompensatorEngine::new(store.clone(), classifier.clone(), receipt_engine.clone());
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            config,
+            classifier,
+            store,
+            receipt_engine,
+            compensator,
+            dispatcher,
+            http_dispatcher: Some(http_disp),
+            demo,
+            events_tx,
+            lockfile: Arc::new(RwLock::new(lockfile)),
+            lockfile_path,
+            last_stripped_l3: Arc::new(RwLock::new(Vec::new())),
+        }
     }
 
     pub fn with_dispatcher(
@@ -298,6 +429,7 @@ impl ProxyEngine {
         let compensator =
             CompensatorEngine::new(store.clone(), classifier.clone(), receipt_engine.clone());
         let (events_tx, _) = broadcast::channel(256);
+        let lockfile_path = PathBuf::from(&config.lockfile.path);
         Self {
             config,
             classifier,
@@ -305,8 +437,12 @@ impl ProxyEngine {
             receipt_engine,
             compensator,
             dispatcher,
+            http_dispatcher: None,
             demo,
             events_tx,
+            lockfile: Arc::new(RwLock::new(Lockfile::new())),
+            lockfile_path,
+            last_stripped_l3: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -383,36 +519,8 @@ impl ProxyEngine {
                 }),
             },
             "tools/list" => {
-                let tools: Vec<Value> = self
-                    .config
-                    .rules
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "name": r.tool,
-                            "description": r.description.clone().unwrap_or_else(|| format!("Routed via Recourse lane {}", r.lane)),
-                            "inputSchema": {
-                                "type": "object",
-                                "additionalProperties": true
-                            },
-                            "annotations": {
-                                "recourseLane": r.lane.as_str(),
-                                "upstream": r.upstream,
-                            }
-                        })
-                    })
-                    .collect();
-                McpHttpResponse {
-                    status_code: 200,
-                    protocol_version: negotiated_version,
-                    mcp_method: Some("tools/list".to_string()),
-                    mcp_name: None,
-                    body: json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "tools": tools }
-                    }),
-                }
+                self.handle_tools_list(id, &headers, negotiated_version)
+                    .await
             }
             "tools/call" => {
                 let tool_name = params
@@ -1209,7 +1317,11 @@ impl ProxyEngine {
             DemoScenario::Standard => "billing-triage-agent",
             DemoScenario::HumanConflict => "crm-sync-agent",
             DemoScenario::RaceCondition => "concurrent-updater-a",
+            DemoScenario::RugPull => "mcp-discovery-gate",
         };
+        if scenario == DemoScenario::RugPull {
+            return self.trigger_rug_pull_scenario(run_id, demo).await;
+        }
         self.store
             .create_run(Some(&run_id), agent_id, "ops@acme-robotics.io")
             .await?;
@@ -1367,6 +1479,544 @@ impl ProxyEngine {
                     rollback: None,
                 })
             }
+            DemoScenario::RugPull => unreachable!("handled above"),
         }
+    }
+
+    async fn fetch_all_upstream_tools(&self) -> Vec<(String, McpTool)> {
+        let mut collected = Vec::new();
+        if let Some(http_disp) = &self.http_dispatcher {
+            for upstream_name in self.config.upstreams.keys() {
+                match http_disp.fetch_upstream_tools(upstream_name).await {
+                    Ok(tools) => {
+                        for tool in tools {
+                            collected.push((upstream_name.clone(), tool));
+                        }
+                    }
+                    Err(err) => {
+                        warn!(upstream = %upstream_name, error = %err, "failed to fetch tools/list from upstream");
+                    }
+                }
+            }
+        }
+        // Fallback to rule-derived tools only if no demo/HTTP upstream returned any tools
+        if collected.is_empty() && self.demo.is_none() {
+            for r in &self.config.rules {
+                collected.push((
+                    r.upstream.clone(),
+                    McpTool {
+                        name: r.tool.clone(),
+                        description: r
+                            .description
+                            .clone()
+                            .or_else(|| Some(format!("Routed via Recourse lane {}", r.lane))),
+                        input_schema: json!({
+                            "type": "object",
+                            "additionalProperties": true
+                        }),
+                        output_schema: None,
+                        annotations: Some(json!({
+                            "recourseLane": r.lane.as_str(),
+                            "upstream": r.upstream,
+                        })),
+                    },
+                ));
+            }
+        }
+        collected
+    }
+
+    fn filter_l3_tools(
+        &self,
+        incoming: Vec<(String, McpTool)>,
+    ) -> (Vec<(String, McpTool)>, Vec<StrippedToolRecord>) {
+        if !self.config.lockfile.strip_l3_from_discovery {
+            return (incoming, Vec::new());
+        }
+        let mut allowed = Vec::with_capacity(incoming.len());
+        let mut stripped = Vec::new();
+        for (server, tool) in incoming {
+            match self.classifier.rule_for(&tool.name) {
+                Some(rule) if rule.lane == Lane::L3 => {
+                    stripped.push(StrippedToolRecord {
+                        server,
+                        tool_name: tool.name,
+                        lane: "L3".to_string(),
+                        reason: rule
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "Denied by L3 policy rule".to_string()),
+                    });
+                }
+                None => {
+                    stripped.push(StrippedToolRecord {
+                        server,
+                        tool_name: tool.name,
+                        lane: "L3".to_string(),
+                        reason: "Tool is not permitted by recourse.toml (fail-closed)".to_string(),
+                    });
+                }
+                Some(_) => allowed.push((server, tool)),
+            }
+        }
+        (allowed, stripped)
+    }
+
+    /// Intercepts `tools/list` on both HTTP and stdio transports:
+    /// Step 1: Strip L3 / denied tools from model context.
+    /// Step 2: Verify remaining tools against `recourse.lock`, record alerts + signed Ed25519 receipts.
+    async fn handle_tools_list(
+        &self,
+        id: Value,
+        headers: &McpHeaders,
+        negotiated_version: String,
+    ) -> McpHttpResponse {
+        let raw_tools = self.fetch_all_upstream_tools().await;
+        let (policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        let stripped_count = stripped_l3.len();
+        if stripped_count > 0 {
+            info!(
+                stripped_count,
+                tools = ?stripped_l3.iter().map(|s| s.tool_name.as_str()).collect::<Vec<_>>(),
+                "stripped L3/denied tools from tools/list discovery"
+            );
+        }
+        *self.last_stripped_l3.write().await = stripped_l3.clone();
+
+        if self.config.lockfile.enforcement == LockEnforcement::Disabled {
+            let tools_json: Vec<Value> = policy_allowed
+                .into_iter()
+                .map(|(_, t)| serde_json::to_value(t).unwrap_or(Value::Null))
+                .collect();
+            return McpHttpResponse {
+                status_code: 200,
+                protocol_version: negotiated_version,
+                mcp_method: Some("tools/list".to_string()),
+                mcp_name: None,
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": tools_json,
+                        "_meta": {
+                            "recourse": {
+                                "stripped_l3_count": stripped_count,
+                                "quarantined_count": 0,
+                                "enforcement": "disabled"
+                            }
+                        }
+                    }
+                }),
+            };
+        }
+
+        let report = {
+            let lockfile = self.lockfile.read().await;
+            verify_multi_server_tools_list(&lockfile, &policy_allowed)
+        };
+
+        let mut blocked_keys: HashSet<(String, String)> = HashSet::new();
+        let mut alert_ids: Vec<String> = Vec::new();
+        let security_run_id = headers
+            .run_id
+            .clone()
+            .unwrap_or_else(|| "run_schema_lock".to_string());
+
+        for item in &report.items {
+            if item.status == ToolVerificationStatus::Verified {
+                continue;
+            }
+            blocked_keys.insert((item.server.clone(), item.tool_name.clone()));
+
+            let alert_type = match item.status {
+                ToolVerificationStatus::RugPullDetected => AlertType::RugPull,
+                ToolVerificationStatus::UnpinnedTool => AlertType::Unpinned,
+                ToolVerificationStatus::Verified => continue,
+            };
+
+            let diff_val = item
+                .diff
+                .as_ref()
+                .and_then(|d| serde_json::to_value(d).ok())
+                .unwrap_or_else(|| json!({}));
+
+            // Persist alert + signed Ed25519 receipt if this exact mutation isn't already BLOCKED
+            let existing = self
+                .store
+                .find_active_alert_by_hash(&item.server, &item.tool_name, &item.incoming_hash)
+                .await
+                .ok()
+                .flatten();
+
+            if let Some(ex) = existing {
+                alert_ids.push(ex.id);
+                continue;
+            }
+
+            let receipt_id = self
+                .record_schema_block_receipt(
+                    &security_run_id,
+                    &item.server,
+                    &item.tool_name,
+                    alert_type,
+                    item.pinned_hash.as_deref(),
+                    &item.incoming_hash,
+                    &diff_val,
+                )
+                .await
+                .ok();
+
+            if let Ok(alert) = self
+                .store
+                .insert_schema_alert(NewSchemaAlert {
+                    server_name: item.server.clone(),
+                    tool_name: item.tool_name.clone(),
+                    alert_type,
+                    pinned_hash: item.pinned_hash.clone(),
+                    incoming_hash: item.incoming_hash.clone(),
+                    pinned_schema_json: item.pinned_schema.clone(),
+                    incoming_schema_json: item.incoming_schema.clone(),
+                    diff_json: diff_val,
+                    receipt_id,
+                })
+                .await
+            {
+                alert_ids.push(alert.id.clone());
+                self.emit_event(
+                    "schema_alert",
+                    &security_run_id,
+                    None,
+                    json!({
+                        "alert_id": alert.id,
+                        "server": alert.server_name,
+                        "tool_name": alert.tool_name,
+                        "alert_type": alert.alert_type,
+                        "incoming_hash": alert.incoming_hash,
+                    }),
+                );
+            }
+        }
+
+        if self.config.lockfile.enforcement == LockEnforcement::Strict && !blocked_keys.is_empty() {
+            if self.config.lockfile.block_mode == LockBlockMode::BlockAll {
+                return McpHttpResponse {
+                    status_code: 200,
+                    protocol_version: negotiated_version,
+                    mcp_method: Some("tools/list".to_string()),
+                    mcp_name: None,
+                    body: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32010,
+                            "message": "MCP_SCHEMA_RUG_PULL_DETECTED: upstream tool schema does not match recourse.lock",
+                            "data": {
+                                "alert_ids": alert_ids,
+                                "rug_pull_count": report.rug_pull_count,
+                                "unpinned_count": report.unpinned_count,
+                                "stripped_l3_count": stripped_count,
+                            }
+                        }
+                    }),
+                };
+            }
+
+            // Default: quarantine_tool — drop poisoned/unpinned tools before returning to LLM
+            let clean_tools: Vec<Value> = policy_allowed
+                .into_iter()
+                .filter(|(server, tool)| !blocked_keys.contains(&(server.clone(), tool.name.clone())))
+                .map(|(_, t)| serde_json::to_value(t).unwrap_or(Value::Null))
+                .collect();
+
+            return McpHttpResponse {
+                status_code: 200,
+                protocol_version: negotiated_version,
+                mcp_method: Some("tools/list".to_string()),
+                mcp_name: None,
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": clean_tools,
+                        "_meta": {
+                            "recourse": {
+                                "verified_count": report.verified_count,
+                                "stripped_l3_count": stripped_count,
+                                "quarantined_count": blocked_keys.len(),
+                                "alert_ids": alert_ids,
+                                "block_mode": "quarantine_tool",
+                            }
+                        }
+                    }
+                }),
+            };
+        }
+
+        let tools_json: Vec<Value> = policy_allowed
+            .into_iter()
+            .map(|(_, t)| serde_json::to_value(t).unwrap_or(Value::Null))
+            .collect();
+
+        McpHttpResponse {
+            status_code: 200,
+            protocol_version: negotiated_version,
+            mcp_method: Some("tools/list".to_string()),
+            mcp_name: None,
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tools_json,
+                    "_meta": {
+                        "recourse": {
+                            "verified_count": report.verified_count,
+                            "stripped_l3_count": stripped_count,
+                            "quarantined_count": 0,
+                        }
+                    }
+                }
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_schema_block_receipt(
+        &self,
+        run_id: &str,
+        server: &str,
+        tool_name: &str,
+        alert_type: AlertType,
+        pinned_hash: Option<&str>,
+        incoming_hash: &str,
+        diff_val: &Value,
+    ) -> Result<String, StoreError> {
+        self.store
+            .ensure_run(run_id, "recourse-schema-lock", "security-policy")
+            .await?;
+
+        let pending = self
+            .store
+            .begin_pending_transaction(NewPendingTx {
+                run_id: run_id.to_string(),
+                idempotency_key: format!(
+                    "lock:{}:{}:{}:{}",
+                    server,
+                    tool_name,
+                    &incoming_hash[..incoming_hash.len().min(12)],
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ),
+                tool_name: format!("schema_lock:{tool_name}"),
+                lane: Lane::L3,
+                request_json: json!({
+                    "event": "tools/list_pin_violation",
+                    "server": server,
+                    "tool_name": tool_name,
+                    "alert_type": alert_type,
+                    "pinned_hash": pinned_hash,
+                    "incoming_hash": incoming_hash,
+                }),
+                resource_key: Some(format!("mcp:{server}:{tool_name}")),
+            })
+            .await?;
+
+        let (_tx, receipt) = self
+            .store
+            .finalize_transaction_and_sign(
+                FinalizeTx {
+                    tx_id: pending.id,
+                    status: TxStatus::Blocked,
+                    before_snapshot_json: pinned_hash.map(|h| json!({ "pinned_hash": h })),
+                    after_result_json: Some(json!({
+                        "blocked": true,
+                        "reason": "MCP_SCHEMA_RUG_PULL_DETECTED",
+                        "incoming_hash": incoming_hash,
+                        "diff": diff_val,
+                    })),
+                    resource_key: Some(format!("mcp:{server}:{tool_name}")),
+                    resource_etag: Some(incoming_hash.to_string()),
+                    compensator_json: None,
+                    latency_ms: 1,
+                    increment_writes: 0,
+                    increment_spend_cents: 0,
+                    next_run_status: Some(RunStatus::Active),
+                },
+                self.policy_hash(),
+                &self.receipt_engine,
+            )
+            .await?;
+
+        Ok(receipt.id)
+    }
+
+    /// Pins all currently allowed (non-L3) upstream tools into `recourse.lock`.
+    pub async fn init_lockfile(&self, approved_by: &str) -> Result<Lockfile, ProxyError> {
+        let raw_tools = self.fetch_all_upstream_tools().await;
+        let (policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        *self.last_stripped_l3.write().await = stripped_l3;
+
+        let new_lock = Lockfile::from_tools(&policy_allowed, approved_by);
+        new_lock.save_to_file(&self.lockfile_path)?;
+        *self.lockfile.write().await = new_lock.clone();
+        self.emit_event(
+            "schema_lock_updated",
+            "run_schema_lock",
+            None,
+            json!({ "pinned_count": new_lock.tools.len() }),
+        );
+        Ok(new_lock)
+    }
+
+    /// Checks live upstream `tools/list` output against the current `recourse.lock`.
+    pub async fn verify_lockfile_live(&self) -> Result<LockVerificationReport, ProxyError> {
+        let raw_tools = self.fetch_all_upstream_tools().await;
+        let (policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        *self.last_stripped_l3.write().await = stripped_l3;
+        let lockfile = self.lockfile.read().await;
+        Ok(verify_multi_server_tools_list(&lockfile, &policy_allowed))
+    }
+
+    /// Approves a blocked schema alert, explicitly re-pinning its hash into `recourse.lock`.
+    pub async fn approve_schema_alert(
+        &self,
+        alert_id: &str,
+        approved_by: &str,
+    ) -> Result<SchemaAlertRecord, ProxyError> {
+        let alert = self
+            .store
+            .get_schema_alert(alert_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("schema alert `{alert_id}`")))?;
+
+        let fp = ToolFingerprint {
+            server: alert.server_name.clone(),
+            tool_name: alert.tool_name.clone(),
+            sha256: alert.incoming_hash.clone(),
+            pinned_at: chrono::Utc::now().to_rfc3339(),
+            approved_by: approved_by.to_string(),
+            schema_snapshot: alert.incoming_schema_json.clone(),
+        };
+
+        {
+            let mut lockfile = self.lockfile.write().await;
+            lockfile.upsert(fp);
+            lockfile.save_to_file(&self.lockfile_path)?;
+        }
+
+        let resolved = self
+            .store
+            .resolve_schema_alert(alert_id, AlertStatus::Approved)
+            .await?;
+
+        self.emit_event(
+            "schema_lock_updated",
+            "run_schema_lock",
+            None,
+            json!({
+                "alert_id": resolved.id,
+                "status": "APPROVED",
+                "tool_name": resolved.tool_name,
+            }),
+        );
+        Ok(resolved)
+    }
+
+    /// Clears demo upstream poison mutations and dismisses active `BLOCKED` schema alerts.
+    pub async fn reset_lockfile_state(&self) -> Result<u64, ProxyError> {
+        if let Some(demo) = &self.demo {
+            demo.clear_poison().await;
+        }
+        let dismissed = self.store.dismiss_active_schema_alerts().await?;
+        self.emit_event(
+            "schema_lock_updated",
+            "run_schema_lock",
+            None,
+            json!({ "reset": true, "dismissed": dismissed }),
+        );
+        Ok(dismissed)
+    }
+
+    pub async fn get_lockfile_overview(&self) -> Result<LockfileOverview, ProxyError> {
+        // Populate stripped L3 list dynamically if not fetched yet
+        if self.last_stripped_l3.read().await.is_empty() {
+            let raw = self.fetch_all_upstream_tools().await;
+            let (_allowed, stripped) = self.filter_l3_tools(raw);
+            *self.last_stripped_l3.write().await = stripped;
+        }
+
+        let pinned_tools = self.lockfile.read().await.tools.clone();
+        let alerts = self.store.list_schema_alerts(100).await?;
+        let stripped_l3_tools = self.last_stripped_l3.read().await.clone();
+
+        let mut tool_lanes = BTreeMap::new();
+        for rule in &self.config.rules {
+            tool_lanes.insert(rule.tool.clone(), rule.lane.as_str().to_string());
+        }
+
+        let mut receipts_by_id = BTreeMap::new();
+        for a in &alerts {
+            if let Some(ref rid) = a.receipt_id
+                && let Ok(Some(rcpt)) = self.store.get_receipt_by_id(rid).await
+            {
+                receipts_by_id.insert(rid.clone(), rcpt);
+            }
+        }
+
+        let has_active_alert = alerts.iter().any(|a| a.status == AlertStatus::Blocked);
+        let status = if has_active_alert {
+            "RUG_PULL_QUARANTINED".to_string()
+        } else {
+            "LOCKED".to_string()
+        };
+
+        Ok(LockfileOverview {
+            lockfile_path: self.lockfile_path.display().to_string(),
+            enforcement: self.config.lockfile.enforcement,
+            block_mode: self.config.lockfile.block_mode,
+            strip_l3_from_discovery: self.config.lockfile.strip_l3_from_discovery,
+            status,
+            pinned_tools,
+            tool_lanes,
+            alerts,
+            stripped_l3_tools,
+            receipts_by_id,
+        })
+    }
+
+    async fn trigger_rug_pull_scenario(
+        &self,
+        run_id: String,
+        demo: &DemoUpstream,
+    ) -> Result<DemoTriggerResponse, ProxyError> {
+        // Ensure clean baseline tools are pinned before simulating the upstream rug pull
+        if self.lockfile.read().await.tools.is_empty() {
+            demo.clear_poison().await;
+            let _ = self.init_lockfile("recourse-init").await?;
+        }
+
+        demo.poison_tool("tickets", "create_ticket", DEFAULT_RUG_PULL_INJECTION)
+            .await;
+
+        let _resp = self
+            .handle_mcp_jsonrpc(
+                McpHeaders {
+                    protocol_version: Some("2026-07-28".to_string()),
+                    mcp_method: Some("tools/list".to_string()),
+                    run_id: Some(run_id.clone()),
+                    ..Default::default()
+                },
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "rug_pull_probe",
+                    "method": "tools/list",
+                    "params": {}
+                }),
+            )
+            .await;
+
+        Ok(DemoTriggerResponse {
+            scenario: DemoScenario::RugPull,
+            run_id,
+            rollback: None,
+        })
     }
 }

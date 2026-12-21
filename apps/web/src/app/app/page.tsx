@@ -11,8 +11,10 @@ import {
   GitFork,
   Layers,
   ListChecks,
+  Lock,
   Moon,
   Play,
+  Plug,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -21,16 +23,21 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  approveSchemaAlertOnProxy,
   approveStagedOnProxy,
   checkProxyHealth,
+  fetchLockfile,
   fetchPolicy,
   fetchRunDetail,
   fetchRuns,
   fetchStagingQueue,
   rejectStagedOnProxy,
+  resetDemoOnProxy,
+  resetLockfileOnProxy,
   rollbackRunOnProxy,
   subscribeProxyEvents,
   triggerDemoOnProxy,
+  verifyLockfileOnProxy,
   verifyRunOnProxy,
 } from "@/lib/api";
 import {
@@ -40,6 +47,7 @@ import {
 } from "@/lib/sandbox-engine";
 import type {
   DemoScenario,
+  LockfileOverview,
   PolicySummary,
   RunDetail,
   RunRecord,
@@ -47,10 +55,12 @@ import type {
 } from "@/lib/types";
 import { CodeBlock } from "@/components/CodeBlock";
 import { CommandPalette, type NavSection } from "@/components/CommandPalette";
+import { ConnectAgentModal } from "@/components/ConnectAgentModal";
 import { ExecutionDag } from "@/components/ExecutionDag";
 import { ForensicInspector } from "@/components/ForensicInspector";
 import { RecourseLogo } from "@/components/RecourseLogo";
 import { RollbackModal } from "@/components/RollbackModal";
+import { SchemaLockView } from "@/components/SchemaLockView";
 import { LaneBadge, StatusBadge, statusDotColor } from "@/components/StatusPill";
 
 const MECHANICAL_EASE: [number, number, number, number] = [0.2, 0, 0, 1];
@@ -100,9 +110,11 @@ export default function ControlPlanePage() {
   const [selectedTxId, setSelectedTxId] = useState<string | null>(null);
   const [stagedQueue, setStagedQueue] = useState<TransactionRecord[]>([]);
   const [policy, setPolicy] = useState<PolicySummary>(DEFAULT_POLICY_SUMMARY);
+  const [lockOverview, setLockOverview] = useState<LockfileOverview | null>(null);
 
   const [simMenuOpen, setSimMenuOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -123,6 +135,7 @@ export default function ControlPlanePage() {
     const list = sb.listRuns();
     setRuns(list);
     setStagedQueue(sb.listStaged());
+    setLockOverview(await sb.getLockfileOverview());
     const targetId =
       preferRunId && list.some((r) => r.id === preferRunId)
         ? preferRunId
@@ -142,15 +155,17 @@ export default function ControlPlanePage() {
   }, []);
 
   const loadFromProxy = useCallback(async (preferRunId?: string | null) => {
-    const [runsRes, stagingRes, policyRes] = await Promise.all([
+    const [runsRes, stagingRes, policyRes, lockRes] = await Promise.all([
       fetchRuns(),
       fetchStagingQueue(),
       fetchPolicy(),
+      fetchLockfile(),
     ]);
     setLatencyMs(runsRes.latencyMs);
     setRuns(runsRes.data.runs);
     setStagedQueue(stagingRes.data.staged);
     setPolicy(policyRes.data);
+    setLockOverview(lockRes.data);
 
     const targetId =
       preferRunId && runsRes.data.runs.some((r) => r.id === preferRunId)
@@ -236,9 +251,82 @@ export default function ControlPlanePage() {
         const res = await sandboxRef.current!.triggerScenario(scenario);
         await loadFromSandbox(res.run_id);
       }
-      setSection("runs");
+      setSection(scenario === "rug_pull" ? "lock" : "runs");
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "Simulation failed");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleVerifyLockfile = async () => {
+    setBusyAction(true);
+    setBannerError(null);
+    try {
+      if (mode === "live") {
+        await verifyLockfileOnProxy();
+        await loadFromProxy(activeRunId);
+      } else {
+        await loadFromSandbox(activeRunId);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Lockfile verify failed");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleApproveSchemaAlert = async (alertId: string) => {
+    setBusyAction(true);
+    setBannerError(null);
+    try {
+      if (mode === "live") {
+        await approveSchemaAlertOnProxy(alertId);
+        await loadFromProxy(activeRunId);
+      } else {
+        await sandboxRef.current!.approveSchemaAlert(alertId);
+        await loadFromSandbox(activeRunId);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Re-pin approval failed");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleResetDemoState = async () => {
+    setSimMenuOpen(false);
+    setBusyAction(true);
+    setBannerError(null);
+    try {
+      if (mode === "live") {
+        await resetDemoOnProxy(true);
+        await loadFromProxy(null);
+      } else {
+        await sandboxRef.current!.resetAllDemoData();
+        await loadFromSandbox(null);
+      }
+      setSection("runs");
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Reset failed");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleResetLockfile = async () => {
+    setBusyAction(true);
+    setBannerError(null);
+    try {
+      if (mode === "live") {
+        await resetLockfileOnProxy();
+        await loadFromProxy(activeRunId);
+      } else {
+        sandboxRef.current!.resetLockfile();
+        await loadFromSandbox(activeRunId);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Lockfile reset failed");
     } finally {
       setBusyAction(false);
     }
@@ -361,6 +449,69 @@ export default function ControlPlanePage() {
     [runDetail]
   );
 
+  const activeAlertCount = useMemo(
+    () =>
+      (lockOverview?.alerts ?? []).filter((a) => a.status === "BLOCKED").length,
+    [lockOverview]
+  );
+
+  // Filter internal `recourse-schema-lock` runs out of Recent Runs so schema alerts live in Schema Lock
+  const visibleRuns = useMemo(
+    () =>
+      runs.filter(
+        (r) => r.agent_id !== "recourse-schema-lock" && r.id !== "run_schema_lock"
+      ),
+    [runs]
+  );
+
+  // Accurate p50 proxy overhead from recorded transaction latencies (excluding browser/demo waits)
+  const proxyP50Ms = useMemo(() => {
+    const txs = runDetail?.transactions ?? [];
+    if (txs.length === 0) return latencyMs;
+    const sorted = txs.map((t) => Math.max(0, t.latency_ms)).sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const median =
+      sorted.length % 2 === 0
+        ? (sorted[mid - 1] + sorted[mid]) / 2
+        : sorted[mid];
+    return Math.max(0.1, median);
+  }, [runDetail, latencyMs]);
+
+  const runStatusBanner = useMemo(() => {
+    if (!runDetail) return null;
+    const status = runDetail.run.status;
+    if (status === "CONFLICT") {
+      const conflictTx = runDetail.transactions.find(
+        (t) => t.status === "CONFLICT"
+      );
+      if (conflictTx) {
+        return {
+          tone: "crimson" as const,
+          text: `Step #${conflictTx.seq_no} halted rollback because ${
+            conflictTx.resource_key ?? conflictTx.tool_name
+          } was modified externally after the agent write. Human edits were preserved.`,
+        };
+      }
+      return {
+        tone: "crimson" as const,
+        text: "Conflict detected: live state diverged from the recorded ETag. External edits were preserved.",
+      };
+    }
+    if (status === "STAGED") {
+      return {
+        tone: "amber" as const,
+        text: "Execution paused at an irreversible L2 action. Review the staging bar below to Approve & Commit or Reject & Abort.",
+      };
+    }
+    if (status === "ROLLED_BACK") {
+      return {
+        tone: "neutral" as const,
+        text: "Run rolled back in reverse LIFO order. Select any L1 row to inspect its preserved Before/After diff and restoration payload.",
+      };
+    }
+    return null;
+  }, [runDetail]);
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Top Utility Bar (44px) */}
@@ -391,11 +542,20 @@ export default function ControlPlanePage() {
             {mode === "live" ? "LIVE PROXY" : "SANDBOX MODE"}
           </div>
           <span className="hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums sm:inline-block">
-            p50 {latencyMs.toFixed(1)} ms
+            p50 {proxyP50Ms.toFixed(1)} ms
           </span>
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setConnectOpen(true)}
+            className="hidden items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:inline-flex"
+          >
+            <Plug className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+            Connect Agent
+          </button>
+
           <button
             type="button"
             onClick={() => setCmdOpen(true)}
@@ -469,6 +629,27 @@ export default function ControlPlanePage() {
                     Stale ETag read snapshot blocks concurrent write
                   </span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleTriggerScenario("rug_pull")}
+                  className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="text-[12px] font-medium text-[#EF4444]">
+                    4. Upstream MCP Rug Pull
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    Poisons tool schema; quarantines before LLM sees it
+                  </span>
+                </button>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                <button
+                  type="button"
+                  onClick={() => void handleResetDemoState()}
+                  className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Reset Demo State
+                </button>
               </div>
             )}
           </div>
@@ -482,12 +663,18 @@ export default function ControlPlanePage() {
           <nav className="space-y-0.5 border-b border-[var(--border-hairline)] p-2">
             {(
               [
-                { id: "runs", label: "Runs", icon: ListChecks, badge: runs.length },
+                { id: "runs", label: "Runs", icon: ListChecks, badge: visibleRuns.length },
                 {
                   id: "staging",
                   label: "Staging Queue",
                   icon: AlertTriangle,
                   badge: stagedQueue.length,
+                },
+                {
+                  id: "lock",
+                  label: "Schema Lock",
+                  icon: Lock,
+                  badge: activeAlertCount,
                 },
                 { id: "policy", label: "Policy (recourse.toml)", icon: FileCode2 },
                 { id: "ledger", label: "Receipt Ledger", icon: ShieldCheck },
@@ -513,7 +700,9 @@ export default function ControlPlanePage() {
                   {"badge" in nav && (
                     <span
                       className={`rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                        nav.id === "staging" && nav.badge > 0
+                        nav.id === "lock" && nav.badge > 0
+                          ? "bg-[#EF4444]/15 text-[#EF4444]"
+                          : nav.id === "staging" && nav.badge > 0
                           ? "bg-[#F59E0B]/15 text-[#F59E0B]"
                           : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
                       }`}
@@ -530,8 +719,8 @@ export default function ControlPlanePage() {
             Recent Runs
           </div>
 
-          <div className="max-h-48 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto lg:max-h-none">
-            {runs.map((run) => {
+          <div className="max-h-48 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto pb-14 lg:max-h-none">
+            {visibleRuns.map((run) => {
               const active = run.id === activeRunId && section === "runs";
               return (
                 <button
@@ -541,10 +730,10 @@ export default function ControlPlanePage() {
                     setSection("runs");
                     void selectRun(run.id);
                   }}
-                  className={`flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors ${
+                  className={`flex w-full flex-col gap-1 border-l-2 px-3 py-2.5 text-left transition-colors ${
                     active
-                      ? "bg-[var(--bg-hover)]"
-                      : "hover:bg-[var(--bg-elevated)]"
+                      ? "border-l-[var(--focus-ring)] bg-[var(--bg-hover)]"
+                      : "border-l-transparent hover:bg-[var(--bg-elevated)]"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -557,7 +746,8 @@ export default function ControlPlanePage() {
                       {run.id}
                     </span>
                     <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                      {run.blast_writes_count}w
+                      {run.blast_writes_count}{" "}
+                      {run.blast_writes_count === 1 ? "write" : "writes"}
                     </span>
                   </div>
                   <div className="flex items-center justify-between font-mono text-[11px] text-[var(--text-secondary)]">
@@ -732,7 +922,21 @@ export default function ControlPlanePage() {
               })}
 
               {/* Center Canvas Content */}
-              <div className="p-4">
+              <div className="space-y-3 p-4">
+                {runStatusBanner && (
+                  <div
+                    className={`rounded-[4px] border px-3.5 py-2 text-[12px] leading-snug ${
+                      runStatusBanner.tone === "crimson"
+                        ? "border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]"
+                        : runStatusBanner.tone === "amber"
+                        ? "border-[#F59E0B]/35 bg-[#F59E0B]/10 text-[#F59E0B]"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {runStatusBanner.text}
+                  </div>
+                )}
+
                 {canvasView === "waterfall" ? (
                   <div className="overflow-hidden rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
                     <table className="w-full border-collapse text-left">
@@ -766,7 +970,11 @@ export default function ControlPlanePage() {
                               }}
                               transition={{ duration: 0.16, ease: MECHANICAL_EASE }}
                               onClick={() => setSelectedTxId(tx.id)}
-                              className="cursor-pointer transition-colors hover:bg-[var(--bg-elevated)]"
+                              className={`cursor-pointer transition-colors hover:bg-[var(--bg-elevated)] ${
+                                isSelected
+                                  ? "shadow-[inset_2px_0_0_0_var(--focus-ring)]"
+                                  : ""
+                              }`}
                             >
                               <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                                 #{tx.seq_no}
@@ -885,6 +1093,17 @@ export default function ControlPlanePage() {
                 </div>
               )}
             </div>
+          )}
+
+          {section === "lock" && lockOverview && (
+            <SchemaLockView
+              overview={lockOverview}
+              busy={busyAction}
+              onTriggerRugPull={() => void handleTriggerScenario("rug_pull")}
+              onVerifyLockfile={() => void handleVerifyLockfile()}
+              onResetUpstream={() => void handleResetLockfile()}
+              onApproveAlert={(id) => void handleApproveSchemaAlert(id)}
+            />
           )}
 
           {section === "policy" && (
@@ -1010,7 +1229,7 @@ export default function ControlPlanePage() {
       <CommandPalette
         open={cmdOpen}
         onOpenChange={setCmdOpen}
-        runs={runs}
+        runs={visibleRuns}
         activeRunId={activeRunId}
         stagedTransactions={stagedQueue}
         onSelectRun={(id) => void selectRun(id)}
@@ -1020,6 +1239,11 @@ export default function ControlPlanePage() {
         onVerifyChain={() => void handleVerifyChain()}
         onApproveStaged={(txId) => void handleApproveStaged(txId)}
         onRejectStaged={(txId) => void handleRejectStaged(txId)}
+      />
+
+      <ConnectAgentModal
+        open={connectOpen}
+        onClose={() => setConnectOpen(false)}
       />
     </div>
   );

@@ -45,6 +45,13 @@ pub fn build_router(engine: Arc<ProxyEngine>) -> Router {
         .route("/api/v1/demo/state", get(demo_state_endpoint))
         .route("/api/v1/demo/mutate", post(demo_mutate_endpoint))
         .route("/api/v1/demo/reset", post(demo_reset_endpoint))
+        .route("/api/v1/lockfile", get(lockfile_overview_endpoint))
+        .route(
+            "/api/v1/lockfile/approve/{alert_id}",
+            post(lockfile_approve_endpoint),
+        )
+        .route("/api/v1/lockfile/reset", post(lockfile_reset_endpoint))
+        .route("/api/v1/lockfile/verify", post(lockfile_verify_endpoint))
         .route("/api/v1/events", get(events_sse_endpoint))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -97,6 +104,17 @@ async fn demo_upstream_endpoint(
 
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "tools/list" {
+        let tools = demo.list_tools_for_service(&service).await;
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools },
+            })),
+        );
+    }
     if method != "tools/call" {
         return (
             StatusCode::BAD_REQUEST,
@@ -317,21 +335,94 @@ async fn demo_mutate_endpoint(
     }
 }
 
-async fn demo_reset_endpoint(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(demo) = &state.engine.demo else {
+#[derive(Debug, Default, Deserialize)]
+struct DemoResetBody {
+    #[serde(default)]
+    clear_runs: bool,
+}
+
+async fn demo_reset_endpoint(
+    State(state): State<AppState>,
+    body: Option<Json<DemoResetBody>>,
+) -> impl IntoResponse {
+    let clear_runs = body.map(|Json(b)| b.clear_runs).unwrap_or(false);
+    if let Some(demo) = &state.engine.demo {
+        if let Err(err) = demo.reset().await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    } else if !clear_runs {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "demo upstream not enabled" })),
         )
             .into_response();
-    };
-    match demo.reset().await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "reset": true }))).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+    }
+
+    if clear_runs {
+        if let Err(err) = state.engine.store.clear_demo_records().await {
+            return map_store_error(err);
+        }
+        let _ = state.engine.events_tx.send(crate::proxy::ProxyEvent {
+            kind: "schema_lock_updated".to_string(),
+            run_id: "system".to_string(),
+            tx_id: None,
+            payload: json!({ "reset": true, "clear_runs": true }),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "reset": true, "cleared_runs": clear_runs })),
+    )
+        .into_response()
+}
+
+async fn lockfile_overview_endpoint(State(state): State<AppState>) -> impl IntoResponse {
+    match state.engine.get_lockfile_overview().await {
+        Ok(overview) => (StatusCode::OK, Json(json!(overview))).into_response(),
+        Err(err) => map_proxy_error(err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApproveAlertBody {
+    approved_by: Option<String>,
+}
+
+async fn lockfile_approve_endpoint(
+    State(state): State<AppState>,
+    Path(alert_id): Path<String>,
+    body: Option<Json<ApproveAlertBody>>,
+) -> impl IntoResponse {
+    let approved_by = body
+        .and_then(|Json(b)| b.approved_by)
+        .unwrap_or_else(|| "operator".to_string());
+    match state.engine.approve_schema_alert(&alert_id, &approved_by).await {
+        Ok(alert) => (StatusCode::OK, Json(json!({ "alert": alert }))).into_response(),
+        Err(err) => map_proxy_error(err),
+    }
+}
+
+async fn lockfile_reset_endpoint(State(state): State<AppState>) -> impl IntoResponse {
+    match state.engine.reset_lockfile_state().await {
+        Ok(dismissed) => (
+            StatusCode::OK,
+            Json(json!({ "reset": true, "dismissed_alerts": dismissed })),
         )
             .into_response(),
+        Err(err) => map_proxy_error(err),
+    }
+}
+
+async fn lockfile_verify_endpoint(State(state): State<AppState>) -> impl IntoResponse {
+    match state.engine.verify_lockfile_live().await {
+        Ok(report) => (StatusCode::OK, Json(json!(report))).into_response(),
+        Err(err) => map_proxy_error(err),
     }
 }
 

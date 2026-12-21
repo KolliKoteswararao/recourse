@@ -7,14 +7,16 @@ import {
   Copy,
   FileCode2,
   ListChecks,
+  Lock,
   Play,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
 import type { DemoScenario, RunRecord, TransactionRecord } from "@/lib/types";
 
-export type NavSection = "runs" | "staging" | "policy" | "ledger";
+export type NavSection = "runs" | "staging" | "lock" | "policy" | "ledger";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -120,6 +122,16 @@ export function CommandPalette({
                 <Play className="h-3.5 w-3.5 text-[#EF4444]" strokeWidth={1.5} />
                 Run Chaos Simulation: 3. Multi-Agent Race Condition
               </Command.Item>
+              <Command.Item
+                onSelect={() => {
+                  onTriggerScenario("rug_pull");
+                  onOpenChange(false);
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-2 text-[12px] text-[#EF4444] aria-selected:bg-[var(--bg-hover)]"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Trigger MCP Rug Pull (4. Schema Poisoning)
+              </Command.Item>
             </Command.Group>
 
             {activeRunId && (
@@ -221,6 +233,16 @@ export function CommandPalette({
               >
                 <ListChecks className="h-3.5 w-3.5" strokeWidth={1.5} />
                 View Runs Waterfall
+              </Command.Item>
+              <Command.Item
+                onSelect={() => {
+                  onChangeSection("lock");
+                  onOpenChange(false);
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-2 text-[12px] text-[var(--text-primary)] aria-selected:bg-[var(--bg-hover)]"
+              >
+                <Lock className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+                Verify Schema Lock (recourse.lock)
               </Command.Item>
               <Command.Item
                 onSelect={() => {

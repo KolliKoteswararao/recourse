@@ -291,16 +291,24 @@ impl CompensatorEngine {
                     let next_etag = undo_res
                         .etag
                         .unwrap_or_else(|| ConcurrencyGuard::compute_etag(&undo_res.body));
+                    let mut preserved_after = match tx.after_result_json.clone() {
+                        Some(Value::Object(map)) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    preserved_after.insert(
+                        "rollback".to_string(),
+                        json!({
+                            "rolled_back": true,
+                            "undo_tool": spec.undo_tool,
+                            "undo_result": undo_res.body,
+                        }),
+                    );
                     let (_updated_tx, rcpt) = self
                         .store
                         .transition_transaction_and_sign(
                             &tx.id,
                             TxStatus::RolledBack,
-                            Some(json!({
-                                "rolled_back": true,
-                                "undo_tool": spec.undo_tool,
-                                "undo_result": undo_res.body,
-                            })),
+                            Some(Value::Object(preserved_after)),
                             Some(next_etag),
                             self.policy_hash(),
                             &self.receipt_engine,

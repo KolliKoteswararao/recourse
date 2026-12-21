@@ -6,6 +6,12 @@ listen_addr = "127.0.0.1:4310"
 database_url = "sqlite://recourse.db?mode=rwc"
 signing_key_env = "RECOURSE_SIGNING_KEY"
 
+[lockfile]
+path = "recourse.lock"
+enforcement = "strict"
+block_mode = "quarantine_tool"
+strip_l3_from_discovery = true
+
 [blast_radius]
 max_writes_per_run = 10
 max_spend_cents_per_run = 50000 # $500.00 hard cap per run

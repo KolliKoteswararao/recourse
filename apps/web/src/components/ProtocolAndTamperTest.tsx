@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Check, Copy, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
 import {
   GENESIS_HASH,
   computeReceiptChainHash,
@@ -13,29 +13,29 @@ import type { Receipt, TransactionRecord, VerificationReport } from "@/lib/types
 export function ArchitectureDiagram() {
   return (
     <div className="overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-          Wire-Level Execution Pipeline (MCP 2026-07-28 / 2025-11-25)
+          Two-Stage Trust Boundary (MCP 2026-07-28 / 2025-11-25)
         </span>
         <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-          WAL-first · ETag Guard · Ed25519
+          Stage 1: Discovery Gate · Stage 2: Execution Gate
         </span>
       </div>
 
       <svg
-        viewBox="0 0 880 180"
-        className="w-full min-w-[640px] text-[var(--text-primary)]"
+        viewBox="0 0 1120 206"
+        className="w-full min-w-[820px] text-[var(--text-primary)]"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         role="img"
-        aria-label="Recourse proxy architecture diagram"
+        aria-label="Recourse two-stage trust boundary architecture diagram"
       >
-        {/* Left Node: AI Agent */}
+        {/* Node 1: AI Agent */}
         <rect
-          x="12"
-          y="42"
-          width="172"
-          height="96"
+          x="10"
+          y="54"
+          width="174"
+          height="98"
           rx="4"
           stroke="currentColor"
           strokeOpacity="0.22"
@@ -43,17 +43,19 @@ export function ArchitectureDiagram() {
           fill="var(--bg-canvas)"
         />
         <text
-          x="28"
-          y="68"
+          x="97"
+          y="78"
+          textAnchor="middle"
           fill="var(--text-muted)"
-          fontSize="10"
+          fontSize="9.5"
           fontFamily="var(--font-geist-mono), monospace"
         >
           REASONING CLIENT
         </text>
         <text
-          x="28"
-          y="92"
+          x="97"
+          y="101"
+          textAnchor="middle"
           fill="var(--text-primary)"
           fontSize="13"
           fontWeight="600"
@@ -62,253 +64,431 @@ export function ArchitectureDiagram() {
           AI Agent
         </text>
         <text
-          x="28"
-          y="112"
+          x="97"
+          y="121"
+          textAnchor="middle"
           fill="var(--text-secondary)"
-          fontSize="11"
+          fontSize="10"
           fontFamily="var(--font-geist-mono), monospace"
         >
-          Claude · Cursor · LangGraph
+          Claude · Cursor
+        </text>
+        <text
+          x="97"
+          y="136"
+          textAnchor="middle"
+          fill="var(--text-muted)"
+          fontSize="9.5"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          LangGraph · Custom
         </text>
 
         {/* Connector 1 */}
         <line
           x1="184"
-          y1="90"
-          x2="246"
-          y2="90"
+          y1="103"
+          x2="218"
+          y2="103"
           stroke="currentColor"
           strokeOpacity="0.35"
           strokeWidth="1.25"
         />
-        <polygon points="246,86 254,90 246,94" fill="currentColor" fillOpacity="0.5" />
+        <polygon points="218,99 226,103 218,107" fill="currentColor" fillOpacity="0.5" />
         <text
-          x="192"
-          y="80"
+          x="205"
+          y="94"
+          textAnchor="middle"
           fill="var(--text-muted)"
-          fontSize="10"
+          fontSize="9.5"
           fontFamily="var(--font-geist-mono), monospace"
         >
-          JSON-RPC
+          MCP
         </text>
 
-        {/* Center Node: RECOURSE */}
+        {/* Outer Recourse Trust Boundary */}
         <rect
-          x="256"
-          y="18"
-          width="368"
-          height="144"
+          x="228"
+          y="12"
+          width="664"
+          height="182"
           rx="6"
           stroke="currentColor"
-          strokeOpacity="0.38"
-          strokeWidth="1.25"
+          strokeOpacity="0.28"
+          strokeWidth="1"
+          strokeDasharray="4 3"
           fill="var(--bg-elevated)"
         />
         <text
-          x="274"
-          y="42"
+          x="244"
+          y="30"
           fill="var(--text-primary)"
-          fontSize="12"
+          fontSize="10.5"
           fontWeight="600"
           fontFamily="var(--font-geist-mono), monospace"
         >
-          RECOURSE PROXY (recourse.toml)
+          RECOURSE PROXY · recourse.toml + recourse.lock
         </text>
 
-        {/* Inner modules */}
+        {/* Stage 1: Discovery Gate */}
         <rect
-          x="274"
-          y="56"
-          width="104"
-          height="42"
+          x="244"
+          y="40"
+          width="214"
+          height="140"
           rx="4"
-          stroke="currentColor"
-          strokeOpacity="0.2"
+          stroke="#10B981"
+          strokeOpacity="0.4"
+          strokeWidth="1"
           fill="var(--bg-surface)"
         />
         <text
-          x="284"
+          x="351"
+          y="58"
+          textAnchor="middle"
+          fill="#10B981"
+          fontSize="9.5"
+          fontWeight="600"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          STAGE 1 · tools/list
+        </text>
+        <text
+          x="351"
           y="74"
+          textAnchor="middle"
           fill="var(--text-primary)"
-          fontSize="11"
+          fontSize="12"
+          fontWeight="600"
+          fontFamily="var(--font-geist-sans), sans-serif"
+        >
+          Discovery Gate
+        </text>
+
+        <rect
+          x="258"
+          y="85"
+          width="186"
+          height="38"
+          rx="4"
+          stroke="#10B981"
+          strokeOpacity="0.35"
+          fill="var(--bg-canvas)"
+        />
+        <text
+          x="351"
+          y="101"
+          textAnchor="middle"
+          fill="var(--text-primary)"
+          fontSize="10.5"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          recourse.lock
+        </text>
+        <text
+          x="351"
+          y="115"
+          textAnchor="middle"
+          fill="#10B981"
+          fontSize="9"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          SHA-256 Schema Pinning
+        </text>
+
+        <rect
+          x="258"
+          y="131"
+          width="186"
+          height="38"
+          rx="4"
+          stroke="#EF4444"
+          strokeOpacity="0.35"
+          fill="var(--bg-canvas)"
+        />
+        <text
+          x="351"
+          y="147"
+          textAnchor="middle"
+          fill="var(--text-primary)"
+          fontSize="10.5"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          L3 Tool Stripping
+        </text>
+        <text
+          x="351"
+          y="161"
+          textAnchor="middle"
+          fill="#EF4444"
+          fontSize="9"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          Hidden From LLM Context
+        </text>
+
+        {/* Internal Connector: Stage 1 -> Stage 2 */}
+        <line
+          x1="458"
+          y1="110"
+          x2="482"
+          y2="110"
+          stroke="currentColor"
+          strokeOpacity="0.35"
+          strokeWidth="1.25"
+        />
+        <polygon points="482,106 490,110 482,114" fill="currentColor" fillOpacity="0.5" />
+        <text
+          x="474"
+          y="101"
+          textAnchor="middle"
+          fill="var(--text-muted)"
+          fontSize="8.5"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          PINNED
+        </text>
+
+        {/* Stage 2: Execution Gate */}
+        <rect
+          x="492"
+          y="40"
+          width="384"
+          height="140"
+          rx="4"
+          stroke="currentColor"
+          strokeOpacity="0.32"
+          strokeWidth="1"
+          fill="var(--bg-surface)"
+        />
+        <text
+          x="684"
+          y="58"
+          textAnchor="middle"
+          fill="#F59E0B"
+          fontSize="9.5"
+          fontWeight="600"
+          fontFamily="var(--font-geist-mono), monospace"
+        >
+          STAGE 2 · tools/call
+        </text>
+        <text
+          x="684"
+          y="74"
+          textAnchor="middle"
+          fill="var(--text-primary)"
+          fontSize="12"
+          fontWeight="600"
+          fontFamily="var(--font-geist-sans), sans-serif"
+        >
+          Execution Gate
+        </text>
+
+        {/* Stage 2 Top Modules */}
+        <rect
+          x="506"
+          y="85"
+          width="112"
+          height="38"
+          rx="4"
+          stroke="currentColor"
+          strokeOpacity="0.22"
+          fill="var(--bg-canvas)"
+        />
+        <text
+          x="562"
+          y="101"
+          textAnchor="middle"
+          fill="var(--text-primary)"
+          fontSize="10.5"
           fontFamily="var(--font-geist-mono), monospace"
         >
           SQLite WAL
         </text>
         <text
-          x="284"
-          y="89"
+          x="562"
+          y="115"
+          textAnchor="middle"
           fill="var(--text-muted)"
-          fontSize="10"
+          fontSize="9"
           fontFamily="var(--font-geist-mono), monospace"
         >
           PENDING first
         </text>
 
         <rect
-          x="388"
-          y="56"
-          width="104"
-          height="42"
+          x="628"
+          y="85"
+          width="112"
+          height="38"
           rx="4"
           stroke="#10B981"
-          strokeOpacity="0.45"
-          fill="var(--bg-surface)"
+          strokeOpacity="0.4"
+          fill="var(--bg-canvas)"
         />
         <text
-          x="398"
-          y="74"
+          x="684"
+          y="101"
+          textAnchor="middle"
           fill="var(--text-primary)"
-          fontSize="11"
+          fontSize="10.5"
           fontFamily="var(--font-geist-mono), monospace"
         >
           ETag Guard
         </text>
         <text
-          x="398"
-          y="89"
+          x="684"
+          y="115"
+          textAnchor="middle"
           fill="#10B981"
-          fontSize="10"
+          fontSize="9"
           fontFamily="var(--font-geist-mono), monospace"
         >
-          LIFO + Conflict
+          LIFO Rollback
         </text>
 
         <rect
-          x="502"
-          y="56"
-          width="104"
-          height="42"
+          x="750"
+          y="85"
+          width="112"
+          height="38"
           rx="4"
           stroke="#F59E0B"
-          strokeOpacity="0.45"
-          fill="var(--bg-surface)"
+          strokeOpacity="0.4"
+          fill="var(--bg-canvas)"
         />
         <text
-          x="512"
-          y="74"
+          x="806"
+          y="101"
+          textAnchor="middle"
           fill="var(--text-primary)"
-          fontSize="11"
+          fontSize="10.5"
           fontFamily="var(--font-geist-mono), monospace"
         >
           Ed25519
         </text>
         <text
-          x="512"
-          y="89"
+          x="806"
+          y="115"
+          textAnchor="middle"
           fill="#F59E0B"
-          fontSize="10"
+          fontSize="9"
           fontFamily="var(--font-geist-mono), monospace"
         >
           SHA-256 Chain
         </text>
 
-        {/* Bottom Lane strip inside Recourse */}
+        {/* Stage 2 Bottom Lane Strip */}
         <rect
-          x="274"
-          y="110"
-          width="78"
-          height="34"
+          x="506"
+          y="131"
+          width="82"
+          height="38"
           rx="4"
           stroke="#71717A"
           strokeOpacity="0.45"
           fill="var(--bg-canvas)"
         />
         <text
-          x="286"
-          y="131"
+          x="547"
+          y="154"
+          textAnchor="middle"
           fill="#71717A"
-          fontSize="11"
+          fontSize="10"
           fontFamily="var(--font-geist-mono), monospace"
         >
           L0 READ
         </text>
 
         <rect
-          x="360"
-          y="110"
+          x="598"
+          y="131"
           width="82"
-          height="34"
+          height="38"
           rx="4"
           stroke="#10B981"
           strokeOpacity="0.45"
           fill="var(--bg-canvas)"
         />
         <text
-          x="370"
-          y="131"
+          x="639"
+          y="154"
+          textAnchor="middle"
           fill="#10B981"
-          fontSize="11"
+          fontSize="10"
           fontFamily="var(--font-geist-mono), monospace"
         >
           L1 WRITE
         </text>
 
         <rect
-          x="450"
-          y="110"
+          x="690"
+          y="131"
           width="82"
-          height="34"
+          height="38"
           rx="4"
           stroke="#F59E0B"
           strokeOpacity="0.45"
           fill="var(--bg-canvas)"
         />
         <text
-          x="460"
-          y="131"
+          x="731"
+          y="154"
+          textAnchor="middle"
           fill="#F59E0B"
-          fontSize="11"
+          fontSize="10"
           fontFamily="var(--font-geist-mono), monospace"
         >
           L2 STAGE
         </text>
 
         <rect
-          x="540"
-          y="110"
-          width="66"
-          height="34"
+          x="782"
+          y="131"
+          width="82"
+          height="38"
           rx="4"
           stroke="#EF4444"
           strokeOpacity="0.45"
           fill="var(--bg-canvas)"
         />
         <text
-          x="548"
-          y="131"
+          x="823"
+          y="154"
+          textAnchor="middle"
           fill="#EF4444"
-          fontSize="11"
+          fontSize="10"
           fontFamily="var(--font-geist-mono), monospace"
         >
           L3 CAP
         </text>
 
-        {/* Connector 2 */}
+        {/* Connector 3 */}
         <line
-          x1="624"
-          y1="90"
-          x2="686"
-          y2="90"
+          x1="892"
+          y1="103"
+          x2="928"
+          y2="103"
           stroke="currentColor"
           strokeOpacity="0.35"
           strokeWidth="1.25"
         />
-        <polygon points="686,86 694,90 686,94" fill="currentColor" fillOpacity="0.5" />
+        <polygon points="928,99 936,103 928,107" fill="currentColor" fillOpacity="0.5" />
         <text
-          x="630"
-          y="80"
+          x="914"
+          y="94"
+          textAnchor="middle"
           fill="var(--text-muted)"
-          fontSize="10"
+          fontSize="9.5"
           fontFamily="var(--font-geist-mono), monospace"
         >
-          IDEMPOTENT
+          SAFE
         </text>
 
         {/* Right Node: Upstreams */}
         <rect
-          x="696"
-          y="24"
+          x="938"
+          y="36"
           width="172"
           height="40"
           rx="4"
@@ -317,18 +497,19 @@ export function ArchitectureDiagram() {
           fill="var(--bg-canvas)"
         />
         <text
-          x="712"
-          y="48"
+          x="1024"
+          y="60"
+          textAnchor="middle"
           fill="var(--text-primary)"
-          fontSize="12"
+          fontSize="11"
           fontFamily="var(--font-geist-mono), monospace"
         >
           PostgreSQL / SQL
         </text>
 
         <rect
-          x="696"
-          y="70"
+          x="938"
+          y="84"
           width="172"
           height="40"
           rx="4"
@@ -337,18 +518,19 @@ export function ArchitectureDiagram() {
           fill="var(--bg-canvas)"
         />
         <text
-          x="712"
-          y="94"
+          x="1024"
+          y="108"
+          textAnchor="middle"
           fill="var(--text-primary)"
-          fontSize="12"
+          fontSize="11"
           fontFamily="var(--font-geist-mono), monospace"
         >
           MCP Servers / CRM
         </text>
 
         <rect
-          x="696"
-          y="116"
+          x="938"
+          y="132"
           width="172"
           height="40"
           rx="4"
@@ -357,15 +539,49 @@ export function ArchitectureDiagram() {
           fill="var(--bg-canvas)"
         />
         <text
-          x="712"
-          y="140"
+          x="1024"
+          y="156"
+          textAnchor="middle"
           fill="var(--text-primary)"
-          fontSize="12"
+          fontSize="11"
           fontFamily="var(--font-geist-mono), monospace"
         >
           Stripe / Payments
         </text>
       </svg>
+    </div>
+  );
+}
+
+function middleEllipsis(value: string, head = 16, tail = 10): string {
+  if (value.length <= head + tail + 3) return value;
+  return `${value.slice(0, head)}…${value.slice(-tail)}`;
+}
+
+function HashCopyRow({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <div className="min-w-0 overflow-x-auto whitespace-nowrap">
+        <span className="text-[var(--text-muted)]">{label}: </span>
+        <span title={value}>{middleEllipsis(value)}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          navigator.clipboard.writeText(value);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1200);
+        }}
+        className="shrink-0 rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        title={`Copy ${label}`}
+      >
+        {copied ? (
+          <Check className="h-3 w-3 text-[#10B981]" strokeWidth={1.5} />
+        ) : (
+          <Copy className="h-3 w-3" strokeWidth={1.5} />
+        )}
+      </button>
     </div>
   );
 }
@@ -391,10 +607,10 @@ export function TamperTest() {
       request_json: {
         table: "customers",
         id: "cust_42",
-        values: { tier: "enterprise", plan_cents: 19900 },
+        values: { tier: "enterprise", plan_cents: 10000 },
       },
       before_snapshot_json: { row: { tier: "pro", plan_cents: 4900 } },
-      after_result_json: { row: { tier: "enterprise", plan_cents: 19900 } },
+      after_result_json: { row: { tier: "enterprise", plan_cents: 10000 } },
       resource_key: "postgres:customers:cust_42",
       resource_etag: "7d3e9f10b2a4",
       compensator_json: null,
@@ -489,6 +705,19 @@ export function TamperTest() {
           )}
           <button
             type="button"
+            onClick={() => {
+              const tampered = editableText.includes("10000")
+                ? editableText.replace("10000", "99999")
+                : editableText.replace(/\d+(?=\s*\n|\s*\})/, "99999");
+              void handleEdit(tampered);
+            }}
+            className="inline-flex items-center gap-1 rounded-[4px] border border-[#EF4444]/45 bg-[#EF4444]/10 px-2 py-1 font-mono text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444]/20"
+          >
+            <AlertTriangle className="h-3 w-3" strokeWidth={1.5} />
+            Tamper 1 Byte
+          </button>
+          <button
+            type="button"
             onClick={() => void initSample()}
             className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -529,19 +758,19 @@ export function TamperTest() {
                 : report?.failure_reason ?? "Verifying…"}
             </div>
             {receipts[0] && (
-              <div className="space-y-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-[10px] text-[var(--text-secondary)]">
-                <div className="truncate">
-                  <span className="text-[var(--text-muted)]">receipt_1.payload_hash: </span>
-                  {receipts[0].payload_hash}
-                </div>
-                <div className="truncate">
-                  <span className="text-[var(--text-muted)]">receipt_1.sig_ed25519:  </span>
-                  {receipts[0].signature_ed25519}
-                </div>
-                <div className="truncate">
-                  <span className="text-[var(--text-muted)]">receipt_2.prev_hash:    </span>
-                  {receipts[1]?.prev_hash}
-                </div>
+              <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-[10.5px] text-[var(--text-secondary)]">
+                <HashCopyRow
+                  label="receipt_1.payload_hash"
+                  value={receipts[0].payload_hash}
+                />
+                <HashCopyRow
+                  label="receipt_1.sig_ed25519"
+                  value={receipts[0].signature_ed25519}
+                />
+                <HashCopyRow
+                  label="receipt_2.prev_hash"
+                  value={receipts[1]?.prev_hash ?? ""}
+                />
               </div>
             )}
           </div>
