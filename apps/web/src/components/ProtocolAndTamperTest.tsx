@@ -9,10 +9,11 @@ import {
   verifyReceiptChainInBrowser,
 } from "@/lib/crypto";
 import type { Receipt, TransactionRecord, VerificationReport } from "@/lib/types";
+import { DraggableScrollArea } from "./DraggableScrollArea";
 
 export function ArchitectureDiagram() {
   return (
-    <div className="overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+    <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
           Two-Stage Trust Boundary (MCP 2026-07-28 / 2025-11-25)
@@ -22,14 +23,19 @@ export function ArchitectureDiagram() {
         </span>
       </div>
 
-      <svg
-        viewBox="0 0 1120 206"
-        className="w-full min-w-[820px] text-[var(--text-primary)]"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        role="img"
-        aria-label="Recourse two-stage trust boundary architecture diagram"
+      <DraggableScrollArea
+        ariaLabel="Scrollable two-stage trust boundary diagram"
+        className="overflow-x-auto pb-2 md:cursor-default md:overflow-x-visible md:pb-0"
       >
+        <svg
+          viewBox="0 0 1120 206"
+          preserveAspectRatio="xMidYMid meet"
+          className="block h-auto w-full min-w-[680px] text-[var(--text-primary)] md:min-w-0"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+          role="img"
+          aria-label="Recourse two-stage trust boundary architecture diagram"
+        >
         {/* Node 1: AI Agent */}
         <rect
           x="10"
@@ -548,7 +554,8 @@ export function ArchitectureDiagram() {
         >
           Stripe / Payments
         </text>
-      </svg>
+        </svg>
+      </DraggableScrollArea>
     </div>
   );
 }
@@ -562,7 +569,7 @@ function HashCopyRow({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="flex items-center justify-between gap-2">
-      <div className="min-w-0 overflow-x-auto whitespace-nowrap">
+      <div className="min-w-0 select-text overflow-x-auto whitespace-nowrap pb-2">
         <span className="text-[var(--text-muted)]">{label}: </span>
         <span title={value}>{middleEllipsis(value)}</span>
       </div>

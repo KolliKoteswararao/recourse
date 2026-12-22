@@ -183,7 +183,7 @@ export function ForensicInspector({
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-4">
+      <div className="flex-1 select-text overflow-y-auto p-4 pb-6">
         {tab === "diff" && (
           <div className="space-y-4">
             {tx.status === "CONFLICT" && (
@@ -237,7 +237,7 @@ export function ForensicInspector({
                   />
                 </div>
               ) : (
-                <div className="overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-mono text-[12px]">
+                <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pb-2 font-mono text-[12px]">
                   {diffLines.map((line, idx) => (
                     <div
                       key={idx}

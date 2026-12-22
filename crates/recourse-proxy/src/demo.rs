@@ -65,6 +65,7 @@ impl DemoUpstream {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
             .busy_timeout(Duration::from_millis(5000));
 
         let pool = SqlitePoolOptions::new()
@@ -261,7 +262,7 @@ impl DemoUpstream {
         let count_row = sqlx::query("SELECT COUNT(*) as cnt FROM demo_customers")
             .fetch_one(&self.pool)
             .await?;
-        let count: i64 = count_row.get("cnt");
+        let count: i64 = count_row.try_get("cnt")?;
         if count == 0 {
             self.seed_defaults().await?;
         }
@@ -269,21 +270,31 @@ impl DemoUpstream {
     }
 
     pub async fn reset(&self) -> Result<(), sqlx::Error> {
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM demo_stripe_refunds")
-            .execute(&self.pool)
+            .execute(&mut *db_tx)
             .await?;
         sqlx::query("DELETE FROM demo_tickets")
-            .execute(&self.pool)
+            .execute(&mut *db_tx)
             .await?;
         sqlx::query("DELETE FROM demo_customers")
-            .execute(&self.pool)
+            .execute(&mut *db_tx)
             .await?;
+        Self::seed_defaults_in_tx(&mut db_tx).await?;
+        db_tx.commit().await?;
         self.clear_poison().await;
-        self.seed_defaults().await?;
         Ok(())
     }
 
     async fn seed_defaults(&self) -> Result<(), sqlx::Error> {
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::seed_defaults_in_tx(&mut db_tx).await?;
+        db_tx.commit().await
+    }
+
+    async fn seed_defaults_in_tx(
+        db_tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<(), sqlx::Error> {
         let now = chrono::Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO demo_customers (id, name, email, tier, plan_cents, balance_cents, updated_at)
@@ -296,7 +307,7 @@ impl DemoUpstream {
         .bind(4900_i64)
         .bind(150000_i64)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut **db_tx)
         .await?;
 
         sqlx::query(
@@ -310,7 +321,7 @@ impl DemoUpstream {
         .bind(1900_i64)
         .bind(42000_i64)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut **db_tx)
         .await?;
 
         Ok(())
@@ -324,16 +335,18 @@ impl DemoUpstream {
         .await?;
         let customers = cust_rows
             .into_iter()
-            .map(|r| DemoCustomer {
-                id: r.get("id"),
-                name: r.get("name"),
-                email: r.get("email"),
-                tier: r.get("tier"),
-                plan_cents: r.get("plan_cents"),
-                balance_cents: r.get("balance_cents"),
-                updated_at: r.get("updated_at"),
+            .map(|r| {
+                Ok(DemoCustomer {
+                    id: r.try_get("id")?,
+                    name: r.try_get("name")?,
+                    email: r.try_get("email")?,
+                    tier: r.try_get("tier")?,
+                    plan_cents: r.try_get("plan_cents")?,
+                    balance_cents: r.try_get("balance_cents")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
         let ticket_rows = sqlx::query(
             "SELECT ticket_id, customer_id, subject, priority, status, created_at FROM demo_tickets ORDER BY created_at",
@@ -342,15 +355,17 @@ impl DemoUpstream {
         .await?;
         let tickets = ticket_rows
             .into_iter()
-            .map(|r| DemoTicket {
-                ticket_id: r.get("ticket_id"),
-                customer_id: r.get("customer_id"),
-                subject: r.get("subject"),
-                priority: r.get("priority"),
-                status: r.get("status"),
-                created_at: r.get("created_at"),
+            .map(|r| {
+                Ok(DemoTicket {
+                    ticket_id: r.try_get("ticket_id")?,
+                    customer_id: r.try_get("customer_id")?,
+                    subject: r.try_get("subject")?,
+                    priority: r.try_get("priority")?,
+                    status: r.try_get("status")?,
+                    created_at: r.try_get("created_at")?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
         let refund_rows = sqlx::query(
             "SELECT refund_id, charge_id, amount_cents, reason, status, created_at FROM demo_stripe_refunds ORDER BY created_at",
@@ -359,15 +374,17 @@ impl DemoUpstream {
         .await?;
         let refunds = refund_rows
             .into_iter()
-            .map(|r| DemoRefund {
-                refund_id: r.get("refund_id"),
-                charge_id: r.get("charge_id"),
-                amount_cents: r.get("amount_cents"),
-                reason: r.get("reason"),
-                status: r.get("status"),
-                created_at: r.get("created_at"),
+            .map(|r| {
+                Ok(DemoRefund {
+                    refund_id: r.try_get("refund_id")?,
+                    charge_id: r.try_get("charge_id")?,
+                    amount_cents: r.try_get("amount_cents")?,
+                    reason: r.try_get("reason")?,
+                    status: r.try_get("status")?,
+                    created_at: r.try_get("created_at")?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
         Ok(DemoStateSnapshot {
             customers,
@@ -499,7 +516,8 @@ impl DemoUpstream {
         .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?
         .ok_or_else(|| UpstreamDispatchError::Rejected(format!("customer `{id}` not found")))?;
 
-        let row_json = customer_row_json(&row);
+        let row_json = customer_row_json(&row)
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
         let etag = ConcurrencyGuard::compute_etag(&row_json);
         Ok(UpstreamCallResult {
             body: json!({
@@ -527,27 +545,34 @@ impl DemoUpstream {
         .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?
         .ok_or_else(|| UpstreamDispatchError::Rejected(format!("customer `{id}` not found")))?;
 
-        let prev_json = customer_row_json(&existing);
-        let name = values
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| existing.get("name"));
-        let email = values
-            .get("email")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| existing.get("email"));
-        let tier = values
-            .get("tier")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| existing.get("tier"));
+        let prev_json = customer_row_json(&existing)
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let existing_name: &str = existing
+            .try_get("name")
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let existing_email: &str = existing
+            .try_get("email")
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let existing_tier: &str = existing
+            .try_get("tier")
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let existing_plan_cents: i64 = existing
+            .try_get("plan_cents")
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let existing_balance_cents: i64 = existing
+            .try_get("balance_cents")
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+        let name = values.get("name").and_then(Value::as_str).unwrap_or(existing_name);
+        let email = values.get("email").and_then(Value::as_str).unwrap_or(existing_email);
+        let tier = values.get("tier").and_then(Value::as_str).unwrap_or(existing_tier);
         let plan_cents = values
             .get("plan_cents")
             .and_then(Value::as_i64)
-            .unwrap_or_else(|| existing.get("plan_cents"));
+            .unwrap_or(existing_plan_cents);
         let balance_cents = values
             .get("balance_cents")
             .and_then(Value::as_i64)
-            .unwrap_or_else(|| existing.get("balance_cents"));
+            .unwrap_or(existing_balance_cents);
         let updated_at = chrono::Utc::now().to_rfc3339();
 
         sqlx::query(
@@ -575,7 +600,8 @@ impl DemoUpstream {
         .await
         .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
 
-        let after_row = customer_row_json(&updated);
+        let after_row = customer_row_json(&updated)
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
         let etag = ConcurrencyGuard::compute_etag(&after_row);
         Ok(UpstreamCallResult {
             body: json!({
@@ -602,7 +628,8 @@ impl DemoUpstream {
             UpstreamDispatchError::Rejected(format!("ticket `{ticket_id}` not found"))
         })?;
 
-        let ticket_json = ticket_row_json(&row);
+        let ticket_json = ticket_row_json(&row)
+            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
         let etag = ConcurrencyGuard::compute_etag(&ticket_json);
         Ok(UpstreamCallResult {
             body: json!({
@@ -620,7 +647,10 @@ impl DemoUpstream {
         subject: &str,
         priority: &str,
     ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
-        let ticket_id = format!("tkt_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let ticket_id = format!(
+            "tkt_{}",
+            Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()
+        );
         let created_at = chrono::Utc::now().to_rfc3339();
 
         sqlx::query(
@@ -683,7 +713,10 @@ impl DemoUpstream {
         amount_cents: i64,
         reason: &str,
     ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
-        let refund_id = format!("re_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let refund_id = format!(
+            "re_{}",
+            Uuid::new_v4().simple().to_string().chars().take(10).collect::<String>()
+        );
         let created_at = chrono::Utc::now().to_rfc3339();
 
         sqlx::query(
@@ -719,23 +752,23 @@ impl DemoUpstream {
 /// comparison across equal business values, OR included as row snapshot. Including business fields
 /// (`id`, `name`, `email`, `tier`, `plan_cents`, `balance_cents`) ensures restoring exact original
 /// row values produces the exact same ETag!
-fn customer_row_json(row: &sqlx::sqlite::SqliteRow) -> Value {
-    json!({
-        "id": row.get::<String, _>("id"),
-        "name": row.get::<String, _>("name"),
-        "email": row.get::<String, _>("email"),
-        "tier": row.get::<String, _>("tier"),
-        "plan_cents": row.get::<i64, _>("plan_cents"),
-        "balance_cents": row.get::<i64, _>("balance_cents"),
-    })
+fn customer_row_json(row: &sqlx::sqlite::SqliteRow) -> Result<Value, sqlx::Error> {
+    Ok(json!({
+        "id": row.try_get::<String, _>("id")?,
+        "name": row.try_get::<String, _>("name")?,
+        "email": row.try_get::<String, _>("email")?,
+        "tier": row.try_get::<String, _>("tier")?,
+        "plan_cents": row.try_get::<i64, _>("plan_cents")?,
+        "balance_cents": row.try_get::<i64, _>("balance_cents")?,
+    }))
 }
 
-fn ticket_row_json(row: &sqlx::sqlite::SqliteRow) -> Value {
-    json!({
-        "ticket_id": row.get::<String, _>("ticket_id"),
-        "customer_id": row.get::<String, _>("customer_id"),
-        "subject": row.get::<String, _>("subject"),
-        "priority": row.get::<String, _>("priority"),
-        "status": row.get::<String, _>("status"),
-    })
+fn ticket_row_json(row: &sqlx::sqlite::SqliteRow) -> Result<Value, sqlx::Error> {
+    Ok(json!({
+        "ticket_id": row.try_get::<String, _>("ticket_id")?,
+        "customer_id": row.try_get::<String, _>("customer_id")?,
+        "subject": row.try_get::<String, _>("subject")?,
+        "priority": row.try_get::<String, _>("priority")?,
+        "status": row.try_get::<String, _>("status")?,
+    }))
 }

@@ -110,16 +110,21 @@ fn replace_pem_private_keys(
     const END_PREFIX: &str = "-----END ";
 
     while let Some(pos) = rest.find(BEGIN) {
-        out.push_str(&rest[..pos]);
-        let after_begin = &rest[pos + BEGIN.len()..];
+        let Some(prefix) = rest.get(..pos) else {
+            break;
+        };
+        out.push_str(prefix);
+        let Some(after_begin) = rest.get(pos + BEGIN.len()..) else {
+            break;
+        };
         if let Some(close_dashes) = after_begin.find("-----") {
-            let header = &after_begin[..close_dashes];
+            let header = after_begin.get(..close_dashes).unwrap_or("");
             if header.ends_with("PRIVATE KEY")
                 && header
                     .chars()
                     .all(|c| c.is_ascii_uppercase() || c == ' ')
             {
-                let after_header = &after_begin[close_dashes + 5..];
+                let after_header = after_begin.get(close_dashes + 5..).unwrap_or("");
                 let end_marker = format!("{END_PREFIX}{header}-----");
                 let consumed = if let Some(end_pos) = after_header.find(&end_marker) {
                     BEGIN.len() + close_dashes + 5 + end_pos + end_marker.len()
@@ -129,8 +134,16 @@ fn replace_pem_private_keys(
                 out.push_str("[REDACTED:PRIVATE_KEY]");
                 *count += 1;
                 types.insert("PRIVATE_KEY".to_string());
-                rest = &rest[pos + consumed..];
-                continue;
+                match rest.get(pos + consumed..) {
+                    Some(next) => {
+                        rest = next;
+                        continue;
+                    }
+                    None => {
+                        rest = "";
+                        break;
+                    }
+                }
             }
         }
         out.push_str(BEGIN);
@@ -146,20 +159,25 @@ fn replace_aws_keys(input: &str, count: &mut usize, types: &mut BTreeSet<String>
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if i + 20 <= bytes.len()
-            && &bytes[i..i + 4] == b"AKIA"
-            && bytes[i + 4..i + 20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && !input[i + 20..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
+        let is_aws_match = bytes.get(i..i + 4) == Some(b"AKIA")
+            && bytes
+                .get(i + 4..i + 20)
+                .is_some_and(|seg| seg.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+            && !input
+                .get(i + 20..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && (i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric()));
+
+        if is_aws_match {
             out.push_str("[REDACTED:AWS_KEY]");
             *count += 1;
             types.insert("AWS_KEY".to_string());
             i += 20;
         } else {
-            let ch = input[i..].chars().next().unwrap();
+            let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -173,9 +191,10 @@ fn replace_github_tokens(input: &str, count: &mut usize, types: &mut BTreeSet<St
     let bytes = input.as_bytes();
 
     while i < bytes.len() {
+        let prev_is_alnum = i > 0 && bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
         // ghp_[A-Za-z0-9]{36}
-        if bytes[i..].starts_with(b"ghp_") && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
-            let rest = &bytes[i + 4..];
+        if bytes.get(i..).is_some_and(|s| s.starts_with(b"ghp_")) && !prev_is_alnum {
+            let rest = bytes.get(i + 4..).unwrap_or(&[]);
             let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
             if len == 36 {
                 out.push_str("[REDACTED:GITHUB_TOKEN]");
@@ -186,10 +205,8 @@ fn replace_github_tokens(input: &str, count: &mut usize, types: &mut BTreeSet<St
             }
         }
         // github_pat_[A-Za-z0-9_]+
-        if bytes[i..].starts_with(b"github_pat_")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            let rest = &bytes[i + 11..];
+        if bytes.get(i..).is_some_and(|s| s.starts_with(b"github_pat_")) && !prev_is_alnum {
+            let rest = bytes.get(i + 11..).unwrap_or(&[]);
             let len = rest
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
@@ -202,7 +219,9 @@ fn replace_github_tokens(input: &str, count: &mut usize, types: &mut BTreeSet<St
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -223,8 +242,9 @@ fn replace_prefixed_keys(
     let p_bytes = prefix.as_bytes();
 
     while i < bytes.len() {
-        if bytes[i..].starts_with(p_bytes) && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
-            let rest = &bytes[i + p_bytes.len()..];
+        let prev_is_alnum = i > 0 && bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
+        if bytes.get(i..).is_some_and(|s| s.starts_with(p_bytes)) && !prev_is_alnum {
+            let rest = bytes.get(i + p_bytes.len()..).unwrap_or(&[]);
             let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
             if len >= 6 {
                 out.push_str(placeholder);
@@ -234,7 +254,9 @@ fn replace_prefixed_keys(
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -249,16 +271,35 @@ fn replace_jwts(input: &str, count: &mut usize, types: &mut BTreeSet<String>) ->
     let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
 
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"eyJ") && (i == 0 || !is_b64url(bytes[i - 1])) {
-            let p1_len = bytes[i..].iter().take_while(|b| is_b64url(**b)).count();
+        let prev_is_b64 = i > 0 && bytes.get(i - 1).is_some_and(|b| is_b64url(*b));
+        if bytes.get(i..).is_some_and(|s| s.starts_with(b"eyJ")) && !prev_is_b64 {
+            let p1_len = bytes
+                .get(i..)
+                .unwrap_or(&[])
+                .iter()
+                .take_while(|b| is_b64url(**b))
+                .count();
             let dot1 = i + p1_len;
-            if p1_len >= 10 && dot1 < bytes.len() && bytes[dot1] == b'.' && bytes[dot1 + 1..].starts_with(b"eyJ") {
+            if p1_len >= 10
+                && bytes.get(dot1) == Some(&b'.')
+                && bytes.get(dot1 + 1..).is_some_and(|s| s.starts_with(b"eyJ"))
+            {
                 let p2_start = dot1 + 1;
-                let p2_len = bytes[p2_start..].iter().take_while(|b| is_b64url(**b)).count();
+                let p2_len = bytes
+                    .get(p2_start..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .take_while(|b| is_b64url(**b))
+                    .count();
                 let dot2 = p2_start + p2_len;
-                if p2_len >= 10 && dot2 < bytes.len() && bytes[dot2] == b'.' {
+                if p2_len >= 10 && bytes.get(dot2) == Some(&b'.') {
                     let p3_start = dot2 + 1;
-                    let p3_len = bytes[p3_start..].iter().take_while(|b| is_b64url(**b)).count();
+                    let p3_len = bytes
+                        .get(p3_start..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .take_while(|b| is_b64url(**b))
+                        .count();
                     if p3_len >= 10 {
                         out.push_str("[REDACTED:JWT]");
                         *count += 1;
@@ -269,7 +310,9 @@ fn replace_jwts(input: &str, count: &mut usize, types: &mut BTreeSet<String>) ->
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -286,25 +329,33 @@ fn replace_env_assignments(input: &str, count: &mut usize, types: &mut BTreeSet<
         let mut matched = false;
         // Require start-of-string or non-alphanumeric boundary before key (allow prefixes like STRIPE_API_KEY)
         for key in KEYS {
-            if bytes[i..].starts_with(key.as_bytes()) {
+            if bytes.get(i..).is_some_and(|s| s.starts_with(key.as_bytes())) {
                 let after_key = i + key.len();
                 let mut cursor = after_key;
-                while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+                while bytes
+                    .get(cursor)
+                    .is_some_and(|b| *b == b' ' || *b == b'\t')
+                {
                     cursor += 1;
                 }
-                if cursor < bytes.len() && bytes[cursor] == b'=' {
+                if bytes.get(cursor) == Some(&b'=') {
                     cursor += 1;
-                    while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+                    while bytes
+                        .get(cursor)
+                        .is_some_and(|b| *b == b' ' || *b == b'\t')
+                    {
                         cursor += 1;
                     }
                     let val_start = cursor;
-                    while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                    while bytes.get(cursor).is_some_and(|b| !b.is_ascii_whitespace()) {
                         cursor += 1;
                     }
-                    let val_slice = &input[val_start..cursor];
-                    // Skip if empty or already redacted by an earlier pass
-                    if !val_slice.is_empty() && !val_slice.starts_with("[REDACTED:") {
-                        out.push_str(&input[i..val_start]);
+                    if let (Some(val_slice), Some(prefix_slice)) =
+                        (input.get(val_start..cursor), input.get(i..val_start))
+                        && !val_slice.is_empty()
+                        && !val_slice.starts_with("[REDACTED:")
+                    {
+                        out.push_str(prefix_slice);
                         out.push_str("[REDACTED:ENV_SECRET]");
                         *count += 1;
                         types.insert("ENV_SECRET".to_string());
@@ -316,7 +367,9 @@ fn replace_env_assignments(input: &str, count: &mut usize, types: &mut BTreeSet<
             }
         }
         if !matched {
-            let ch = input[i..].chars().next().unwrap();
+            let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -332,7 +385,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s.get(..end).unwrap_or("")
 }
 
 #[cfg(test)]

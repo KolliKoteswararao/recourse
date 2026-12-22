@@ -552,7 +552,7 @@ export function HeroSimulator() {
               </span>
             </div>
 
-            <div className="overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+            <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pb-2">
               <table className="w-full border-collapse text-left font-mono text-[11px]">
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
@@ -711,7 +711,7 @@ export function HeroSimulator() {
                 </div>
               )}
 
-              <div className="overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] font-mono text-[11px] leading-relaxed tabular-nums">
+              <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2 font-mono text-[11px] leading-relaxed tabular-nums">
                 <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
                   {selectedTx.resource_key ?? "payload"}
                 </div>

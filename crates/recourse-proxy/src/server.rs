@@ -15,9 +15,11 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::warn;
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MB
 
@@ -131,6 +133,7 @@ pub fn resolve_bind_addr_and_auth(
 pub struct AppState {
     pub engine: Arc<ProxyEngine>,
     pub security: Arc<SecurityPolicyState>,
+    pub shutdown_rx: watch::Receiver<bool>,
 }
 
 pub fn build_router(engine: Arc<ProxyEngine>) -> Router {
@@ -140,6 +143,15 @@ pub fn build_router(engine: Arc<ProxyEngine>) -> Router {
 pub fn build_router_with_security(
     engine: Arc<ProxyEngine>,
     admin_token: Option<String>,
+) -> Router {
+    let (_tx, rx) = watch::channel(false);
+    build_router_with_security_and_shutdown(engine, admin_token, rx)
+}
+
+pub fn build_router_with_security_and_shutdown(
+    engine: Arc<ProxyEngine>,
+    admin_token: Option<String>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Router {
     let security = Arc::new(SecurityPolicyState::from_config_and_env(
         &engine,
@@ -168,6 +180,7 @@ pub fn build_router_with_security(
     let state = AppState {
         engine,
         security: security.clone(),
+        shutdown_rx,
     };
     Router::new()
         .route("/mcp", post(mcp_endpoint))
@@ -216,24 +229,29 @@ async fn security_guard_middleware(
     let path = req.uri().path();
     let headers = req.headers();
 
-    // 1. DNS Rebinding Protection: strict Host header validation on every request.
-    if let Some(host_hdr) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        match normalize_host(host_hdr) {
-            Some(host) if state.security.allowed_hosts.contains(&host) => {}
-            _ => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "forbidden: disallowed Host header (DNS rebinding protection)" })),
-                )
-                    .into_response();
-            }
+    // 1. DNS Rebinding Protection: strict Host header validation on every request (reject non-UTF-8).
+    if let Some(raw_host) = headers.get(header::HOST) {
+        let valid_host = raw_host
+            .to_str()
+            .ok()
+            .and_then(normalize_host)
+            .is_some_and(|host| state.security.allowed_hosts.contains(&host));
+        if !valid_host {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden: disallowed Host header (DNS rebinding protection)" })),
+            )
+                .into_response();
         }
     }
 
-    // 2. CSRF Protection: strict Origin header validation whenever an Origin header is present.
-    if let Some(origin_hdr) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let normalized_origin = origin_hdr.trim().trim_end_matches('/').to_lowercase();
-        if !state.security.allowed_origins.contains(&normalized_origin) {
+    // 2. CSRF Protection: strict Origin header validation whenever an Origin header is present (reject non-UTF-8).
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let valid_origin = raw_origin.to_str().ok().is_some_and(|origin_hdr| {
+            let normalized_origin = origin_hdr.trim().trim_end_matches('/').to_lowercase();
+            state.security.allowed_origins.contains(&normalized_origin)
+        });
+        if !valid_origin {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "forbidden: disallowed Origin header (CSRF protection)" })),
@@ -272,7 +290,7 @@ fn normalize_host(raw: &str) -> Option<String> {
     }
     if trimmed.starts_with('[') {
         let close = trimmed.find(']')?;
-        return Some(trimmed[1..close].to_lowercase());
+        return Some(trimmed.get(1..close)?.to_lowercase());
     }
     let host = match trimmed.split_once(':') {
         Some((h, _)) => h,
@@ -666,16 +684,30 @@ async fn events_sse_endpoint(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.engine.events_tx.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    let shutdown_rx = state.shutdown_rx.clone();
+    let stream = futures_util::stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    let event = Event::default().event(ev.kind).data(data);
-                    return Some((Ok::<Event, Infallible>(event), rx));
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    return None;
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                            let event = Event::default().event(ev.kind).data(data);
+                            return Some((Ok::<Event, Infallible>(event), (rx, shutdown_rx)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "SSE client lagged behind broadcast channel; dropping oldest events");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
             }
         }
     });
@@ -712,14 +744,169 @@ fn map_proxy_error(err: ProxyError) -> axum::response::Response {
     (status, Json(json!({ "error": err.to_string() }))).into_response()
 }
 
-/// Helper to build a `ReceiptEngine` from `signing_key_env` or generate an ephemeral key.
-pub fn load_or_generate_receipt_engine(signing_key_env: Option<&str>) -> ReceiptEngine {
-    if let Some(env_name) = signing_key_env
-        && let Ok(hex_seed) = std::env::var(env_name)
-        && !hex_seed.trim().is_empty()
-        && let Ok(engine) = ReceiptEngine::from_seed_hex(&hex_seed)
-    {
-        return engine;
+/// Resolves the dedicated user data directory path for persisting the Ed25519 signing key
+/// outside the tracked workspace root. Respects `RECOURSE_SIGNING_KEY_FILE` when explicitly set.
+pub fn default_signing_key_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("RECOURSE_SIGNING_KEY_FILE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    ReceiptEngine::generate()
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("recourse").join("signing.key");
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        return PathBuf::from(local_app_data)
+            .join("recourse")
+            .join("signing.key");
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".recourse").join("signing.key");
+    }
+    std::env::temp_dir().join("recourse").join("signing.key")
+}
+
+/// Loads the Ed25519 signing key from `signing_key_env` (defaulting to `RECOURSE_SIGNING_KEY`),
+/// or loads/creates a persistent key file in a dedicated data directory outside the workspace root
+/// with `0600` Unix permissions. Fails loudly if an explicitly supplied key is invalid.
+pub fn load_or_generate_receipt_engine(
+    signing_key_env: Option<&str>,
+) -> Result<ReceiptEngine, String> {
+    let env_name = signing_key_env.unwrap_or("RECOURSE_SIGNING_KEY");
+    if let Ok(hex_seed) = std::env::var(env_name) {
+        let trimmed = hex_seed.trim();
+        if !trimmed.is_empty() {
+            return ReceiptEngine::from_seed_hex(trimmed)
+                .map_err(|e| format!("invalid Ed25519 key in env var `{env_name}`: {e}"));
+        }
+    }
+    load_or_create_key_file(&default_signing_key_path())
+}
+
+/// Loads an Ed25519 seed from `path`, or generates and atomically persists a new one with
+/// restrictive permissions (`0600` on Unix) so receipts stay tied to a stable signing key across restarts.
+pub fn load_or_create_key_file(path: &FsPath) -> Result<ReceiptEngine, String> {
+    if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    warn!(
+                        key_path = %path.display(),
+                        mode = format!("{mode:o}"),
+                        "Ed25519 signing key file has overly permissive permissions; recommend chmod 600"
+                    );
+                }
+            }
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read signing key file `{}`: {e}", path.display()))?;
+        return ReceiptEngine::from_seed_hex(&raw)
+            .map_err(|e| format!("invalid Ed25519 key in `{}`: {e}", path.display()));
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| {
+                    format!(
+                        "failed to create signing key directory `{}`: {e}",
+                        parent.display()
+                    )
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create signing key directory `{}`: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let engine = ReceiptEngine::generate();
+    let seed_hex = engine.seed_hex();
+    let tmp_path = path.with_extension(format!("key.tmp.{}", std::process::id()));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "failed to create temp signing key file `{}`: {e}",
+                    tmp_path.display()
+                )
+            })?;
+        file.write_all(seed_hex.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to write temp signing key file: {e}")
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to sync temp signing key file: {e}")
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, seed_hex.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write temp signing key file `{}`: {e}",
+                tmp_path.display()
+            )
+        })?;
+    }
+
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "failed to atomically persist signing key to `{}`: {e}",
+            path.display()
+        )
+    })?;
+
+    Ok(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_file_persists_across_restarts_and_rejects_invalid_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("recourse").join("signing.key");
+
+        let e1 = load_or_create_key_file(&key_path).unwrap();
+        let e2 = load_or_create_key_file(&key_path).unwrap();
+        assert_eq!(e1.public_key_hex(), e2.public_key_hex());
+        assert_eq!(e1.seed_hex(), e2.seed_hex());
+
+        let bad_path = dir.path().join("bad.key");
+        std::fs::write(&bad_path, "not-valid-hex").unwrap();
+        assert!(load_or_create_key_file(&bad_path).is_err());
+    }
 }

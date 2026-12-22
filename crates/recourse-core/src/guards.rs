@@ -165,13 +165,18 @@ fn check_ssrf_urls(raw: &str, path: &str) -> Result<(), ArgumentViolation> {
 
     for (scheme, allowed_scheme) in ALL_SCHEMES {
         let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(scheme) {
+        // Slice strictly into `lower` (never `raw`): `str::to_lowercase()` can change
+        // UTF-8 byte lengths (e.g., 'İ' 2->3 bytes, 'K' 3->1 byte).
+        while let Some(slice) = lower.get(search_from..) {
+            let Some(rel) = slice.find(scheme) else {
+                break;
+            };
             let start = search_from + rel;
             // Ensure scheme isn't just a suffix of a word like "myhttp://"
             let valid_boundary = start == 0
-                || !raw[..start]
-                    .chars()
-                    .next_back()
+                || !lower
+                    .get(..start)
+                    .and_then(|s| s.chars().next_back())
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
             if valid_boundary {
                 if !allowed_scheme {
@@ -184,8 +189,9 @@ fn check_ssrf_urls(raw: &str, path: &str) -> Result<(), ArgumentViolation> {
                         ),
                     });
                 }
-                let after_scheme = &raw[start + scheme.len()..];
-                if let Some(host) = extract_url_host(after_scheme) {
+                if let Some(after_scheme) = lower.get(start + scheme.len()..)
+                    && let Some(host) = extract_url_host(after_scheme)
+                {
                     classify_ssrf_host(&host, path)?;
                 }
             }
@@ -206,20 +212,20 @@ fn extract_url_host(after_scheme: &str) -> Option<String> {
             )
         })
         .unwrap_or(after_scheme.len());
-    let mut authority = &after_scheme[..authority_end];
+    let mut authority = after_scheme.get(..authority_end)?;
     if authority.is_empty() {
         return None;
     }
 
     // Strip optional userinfo (`user:pass@host`)
     if let Some(at_pos) = authority.rfind('@') {
-        authority = &authority[at_pos + 1..];
+        authority = authority.get(at_pos + 1..)?;
     }
 
     if authority.starts_with('[') {
         // Bracketed IPv6 literal: [::1]:8080
         let close = authority.find(']')?;
-        return Some(authority[1..close].to_string());
+        return Some(authority.get(1..close)?.to_string());
     }
 
     // Strip port if present (`host:port`)
@@ -465,6 +471,26 @@ mod tests {
         assert!(
             inspect_tool_arguments(
                 &json!({ "table": "customers", "id": "cust_42", "values": { "tier": "pro" } }),
+                &cfg
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn unicode_case_folding_length_change_never_panics_in_ssrf_guard() {
+        let cfg = ArgumentGuardConfig::default();
+        // 'İ' (U+0130) expands from 2 bytes to 3 bytes when lowercased; 'K' shrinks from 3 bytes to 1 byte.
+        let err = inspect_tool_arguments(
+            &json!({ "url": "İ http://169.254.169.254/latest/meta-data/" }),
+            &cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, GuardViolationKind::SsrfMetadata);
+
+        assert!(
+            inspect_tool_arguments(
+                &json!({ "note": "KKK https://api.stripe.com/v1/charges İİİ" }),
                 &cfg
             )
             .is_ok()

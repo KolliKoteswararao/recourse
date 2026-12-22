@@ -272,7 +272,7 @@ export function LandingView() {
                   <InlineCopyButton value={DEFAULT_RECOURSE_TOML} />
                 </div>
               </div>
-              <div className="max-h-[420px] overflow-y-auto p-4">
+              <div className="max-h-[420px] select-text overflow-y-auto p-4 pb-2">
                 <CodeBlock code={DEFAULT_RECOURSE_TOML} lang="toml" />
               </div>
             </div>
@@ -442,7 +442,7 @@ export function LandingView() {
                   </span>
                   <InlineCopyButton value={item.cmd} />
                 </div>
-                <div className="mt-2 overflow-x-auto whitespace-nowrap rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[11px] text-[var(--text-primary)]">
+                <div className="mt-2 select-text overflow-x-auto whitespace-nowrap rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 pb-2 font-mono text-[11px] text-[var(--text-primary)]">
                   {item.cmd}
                 </div>
               </div>

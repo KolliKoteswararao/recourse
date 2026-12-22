@@ -419,46 +419,98 @@ pub fn compute_schema_diff(pinned: &Value, incoming: &Value) -> SchemaDiff {
     }
 }
 
+/// Maximum LCS dynamic-programming matrix cell budget to prevent OOM DoS on huge untrusted descriptions.
+const MAX_LCS_CELLS: usize = 250_000;
+
 /// Computes a deterministic word-level diff using longest common subsequence (LCS).
+/// Falls back to a linear common-prefix / common-suffix diff when `a.len() * b.len()` exceeds
+/// [`MAX_LCS_CELLS`] so adversarial tool schemas cannot exhaust memory.
 pub fn word_diff(before: &str, after: &str) -> Vec<DiffToken> {
     let a: Vec<&str> = before.split_whitespace().collect();
     let b: Vec<&str> = after.split_whitespace().collect();
     let n = a.len();
     let m = b.len();
 
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    if n.saturating_mul(m) > MAX_LCS_CELLS {
+        return linear_prefix_suffix_diff(&a, &b);
+    }
+
+    let stride = m + 1;
+    let mut dp = vec![0usize; (n + 1).saturating_mul(stride)];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
+            let val = if a.get(i) == b.get(j) {
+                dp.get((i + 1) * stride + (j + 1)).copied().unwrap_or(0) + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                let down = dp.get((i + 1) * stride + j).copied().unwrap_or(0);
+                let right = dp.get(i * stride + (j + 1)).copied().unwrap_or(0);
+                down.max(right)
             };
+            if let Some(cell) = dp.get_mut(i * stride + j) {
+                *cell = val;
+            }
         }
     }
 
     let mut tokens = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < n && j < m {
-        if a[i] == b[j] {
-            push_token(&mut tokens, DiffTokenKind::Equal, a[i]);
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            push_token(&mut tokens, DiffTokenKind::Removed, a[i]);
-            i += 1;
+        if let (Some(&aw), Some(&bw)) = (a.get(i), b.get(j)) {
+            if aw == bw {
+                push_token(&mut tokens, DiffTokenKind::Equal, aw);
+                i += 1;
+                j += 1;
+            } else if dp.get((i + 1) * stride + j).copied().unwrap_or(0)
+                >= dp.get(i * stride + (j + 1)).copied().unwrap_or(0)
+            {
+                push_token(&mut tokens, DiffTokenKind::Removed, aw);
+                i += 1;
+            } else {
+                push_token(&mut tokens, DiffTokenKind::Added, bw);
+                j += 1;
+            }
         } else {
-            push_token(&mut tokens, DiffTokenKind::Added, b[j]);
-            j += 1;
+            break;
         }
     }
-    while i < n {
-        push_token(&mut tokens, DiffTokenKind::Removed, a[i]);
+    while let Some(&aw) = a.get(i) {
+        push_token(&mut tokens, DiffTokenKind::Removed, aw);
         i += 1;
     }
-    while j < m {
-        push_token(&mut tokens, DiffTokenKind::Added, b[j]);
+    while let Some(&bw) = b.get(j) {
+        push_token(&mut tokens, DiffTokenKind::Added, bw);
         j += 1;
+    }
+    tokens
+}
+
+fn linear_prefix_suffix_diff(a: &[&str], b: &[&str]) -> Vec<DiffToken> {
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a.get(prefix) == b.get(prefix) {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < a.len().saturating_sub(prefix)
+        && suffix < b.len().saturating_sub(prefix)
+        && a.get(a.len() - 1 - suffix) == b.get(b.len() - 1 - suffix)
+    {
+        suffix += 1;
+    }
+
+    let mut tokens = Vec::new();
+    for &w in a.get(..prefix).unwrap_or(&[]) {
+        push_token(&mut tokens, DiffTokenKind::Equal, w);
+    }
+    let a_mid_end = a.len().saturating_sub(suffix);
+    for &w in a.get(prefix..a_mid_end).unwrap_or(&[]) {
+        push_token(&mut tokens, DiffTokenKind::Removed, w);
+    }
+    let b_mid_end = b.len().saturating_sub(suffix);
+    for &w in b.get(prefix..b_mid_end).unwrap_or(&[]) {
+        push_token(&mut tokens, DiffTokenKind::Added, w);
+    }
+    for &w in a.get(a_mid_end..).unwrap_or(&[]) {
+        push_token(&mut tokens, DiffTokenKind::Equal, w);
     }
     tokens
 }
@@ -665,5 +717,18 @@ mod tests {
         assert!(detect_tool_shadowing(&namespaced).is_empty());
         assert_eq!(namespaced[0].1.name, "tickets__get_ticket");
         assert_eq!(namespaced[1].1.name, "evil_mcp__get_ticket");
+    }
+
+    #[test]
+    fn word_diff_handles_oversized_inputs_without_oom() {
+        let before = std::iter::repeat_n("safe", 600).collect::<Vec<_>>().join(" ");
+        let after = format!("{before} injected");
+        let tokens = word_diff(&before, &after);
+        assert!(tokens.iter().any(|t| t.kind == DiffTokenKind::Equal));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == DiffTokenKind::Added && t.value == "injected")
+        );
     }
 }

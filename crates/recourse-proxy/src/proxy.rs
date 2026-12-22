@@ -132,8 +132,28 @@ pub struct DemoTriggerResponse {
     pub rollback: Option<RollbackReport>,
 }
 
+/// Default TCP connect timeout for upstream MCP HTTP servers.
+pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default total request timeout for upstream MCP HTTP servers.
+pub const DEFAULT_UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on raw JSON bytes accepted from any upstream MCP HTTP response.
+pub const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MB
+/// Bounded broadcast channel capacity for live SSE dashboard clients.
+pub const SSE_CHANNEL_CAPACITY: usize = 256;
+
+fn short_uuid(len: usize) -> String {
+    Uuid::new_v4().simple().to_string().chars().take(len).collect()
+}
+
+fn safe_prefix(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s.get(..idx).unwrap_or(s),
+        None => s,
+    }
+}
+
 /// Dispatches upstream MCP tool calls either to the built-in `DemoUpstream` (when enabled
-/// and matched) or to external HTTP JSON-RPC 2.0 MCP servers via `reqwest`.
+/// and matched) or to external HTTP JSON-RPC 2.0 MCP servers via a single shared `reqwest::Client`.
 #[derive(Clone)]
 pub struct HttpAndDemoDispatcher {
     config: RecourseConfig,
@@ -144,16 +164,51 @@ pub struct HttpAndDemoDispatcher {
 
 impl HttpAndDemoDispatcher {
     pub fn new(config: RecourseConfig, demo: Option<DemoUpstream>, timeout: Duration) -> Self {
+        match Self::try_new(
+            config.clone(),
+            demo.clone(),
+            DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
+            timeout,
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                warn!(error = %err, "failed to configure custom reqwest client; falling back to minimal timeout client");
+                let http = reqwest::Client::builder()
+                    .connect_timeout(DEFAULT_UPSTREAM_CONNECT_TIMEOUT)
+                    .timeout(timeout)
+                    .build()
+                    .unwrap_or_else(|fallback_err| {
+                        warn!(error = %fallback_err, "minimal reqwest builder also failed; using default client with explicit tokio::time::timeout");
+                        reqwest::Client::new()
+                    });
+                Self {
+                    config,
+                    demo,
+                    http,
+                    timeout,
+                }
+            }
+        }
+    }
+
+    pub fn try_new(
+        config: RecourseConfig,
+        demo: Option<DemoUpstream>,
+        connect_timeout: Duration,
+        timeout: Duration,
+    ) -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
             .timeout(timeout)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()?;
+        Ok(Self {
             config,
             demo,
             http,
             timeout,
-        }
+        })
     }
 
     fn demo_service_for(&self, upstream: &str) -> Option<&'static str> {
@@ -232,9 +287,7 @@ impl HttpAndDemoDispatcher {
             })?;
 
         let status = resp.status();
-        let payload: Value = resp.json().await.map_err(|e| {
-            UpstreamDispatchError::Transport(format!("invalid JSON from `{upstream}`: {e}"))
-        })?;
+        let payload: Value = read_bounded_json(resp, upstream, MAX_UPSTREAM_RESPONSE_BYTES).await?;
 
         if !status.is_success() {
             let (scrubbed_payload, _) = scrub_response_value(&payload, true, 4096);
@@ -293,11 +346,25 @@ impl HttpAndDemoDispatcher {
                     self.timeout.as_millis()
                 ))
             })?
-            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
-        let payload: Value = resp
-            .json()
-            .await
-            .map_err(|e| UpstreamDispatchError::Transport(e.to_string()))?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    UpstreamDispatchError::Timeout(format!(
+                        "upstream `{upstream}` tools/list timed out: {e}"
+                    ))
+                } else {
+                    UpstreamDispatchError::Transport(format!(
+                        "upstream `{upstream}` tools/list transport failure: {e}"
+                    ))
+                }
+            })?;
+        let status = resp.status();
+        let payload: Value = read_bounded_json(resp, upstream, MAX_UPSTREAM_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            let (scrubbed_payload, _) = scrub_response_value(&payload, true, 4096);
+            return Err(UpstreamDispatchError::Rejected(format!(
+                "upstream `{upstream}` tools/list HTTP {status}: {scrubbed_payload}"
+            )));
+        }
         let tools_val = payload
             .get("result")
             .and_then(|r| r.get("tools"))
@@ -323,6 +390,40 @@ impl HttpAndDemoDispatcher {
         }
         self.list_tools_http_jsonrpc(upstream).await
     }
+}
+
+async fn read_bounded_json(
+    resp: reqwest::Response,
+    upstream: &str,
+    max_bytes: usize,
+) -> Result<Value, UpstreamDispatchError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(UpstreamDispatchError::Transport(format!(
+            "upstream `{upstream}` response ({len} bytes) exceeded {max_bytes}-byte limit"
+        )));
+    }
+    let bytes = resp.bytes().await.map_err(|e| {
+        if e.is_timeout() {
+            UpstreamDispatchError::Timeout(format!(
+                "upstream `{upstream}` body read timed out: {e}"
+            ))
+        } else {
+            UpstreamDispatchError::Transport(format!(
+                "upstream `{upstream}` body read failed: {e}"
+            ))
+        }
+    })?;
+    if bytes.len() > max_bytes {
+        return Err(UpstreamDispatchError::Transport(format!(
+            "upstream `{upstream}` response ({} bytes) exceeded {max_bytes}-byte limit",
+            bytes.len()
+        )));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        UpstreamDispatchError::Transport(format!("invalid JSON from `{upstream}`: {e}"))
+    })
 }
 
 #[async_trait]
@@ -395,8 +496,11 @@ impl ProxyEngine {
         lockfile_path: PathBuf,
     ) -> Self {
         let classifier = LaneClassifier::new(config.clone());
-        let http_disp =
-            HttpAndDemoDispatcher::new(config.clone(), demo.clone(), Duration::from_secs(10));
+        let http_disp = HttpAndDemoDispatcher::new(
+            config.clone(),
+            demo.clone(),
+            DEFAULT_UPSTREAM_REQUEST_TIMEOUT,
+        );
         let dispatcher: Arc<dyn UpstreamDispatcher> = Arc::new(http_disp.clone());
         let lockfile = if lockfile_path.exists() {
             Lockfile::from_file(&lockfile_path).unwrap_or_else(|_| Lockfile::new())
@@ -405,7 +509,7 @@ impl ProxyEngine {
         };
         let compensator =
             CompensatorEngine::new(store.clone(), classifier.clone(), receipt_engine.clone());
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
         Self {
             config,
             classifier,
@@ -432,7 +536,7 @@ impl ProxyEngine {
     ) -> Self {
         let compensator =
             CompensatorEngine::new(store.clone(), classifier.clone(), receipt_engine.clone());
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
         let lockfile_path = PathBuf::from(&config.lockfile.path);
         Self {
             config,
@@ -465,6 +569,25 @@ impl ProxyEngine {
     }
 
     pub async fn handle_mcp_jsonrpc(&self, headers: McpHeaders, req: Value) -> McpHttpResponse {
+        let negotiated_version = match headers.protocol_version.as_deref() {
+            Some("2025-11-25") => "2025-11-25".to_string(),
+            _ => "2026-07-28".to_string(),
+        };
+
+        if !req.is_object() {
+            return McpHttpResponse {
+                status_code: 400,
+                protocol_version: negotiated_version,
+                mcp_method: headers.mcp_method,
+                mcp_name: headers.mcp_name,
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+                }),
+            };
+        }
+
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req
             .get("method")
@@ -473,11 +596,6 @@ impl ProxyEngine {
             .or(headers.mcp_method.clone())
             .unwrap_or_default();
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-        let negotiated_version = match headers.protocol_version.as_deref() {
-            Some("2025-11-25") => "2025-11-25".to_string(),
-            _ => "2026-07-28".to_string(),
-        };
 
         match method.as_str() {
             "initialize" => {
@@ -559,9 +677,7 @@ impl ProxyEngine {
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .or(headers.run_id)
-                    .unwrap_or_else(|| {
-                        format!("run_{}", &Uuid::new_v4().simple().to_string()[..8])
-                    });
+                    .unwrap_or_else(|| format!("run_{}", short_uuid(8)));
                 let agent_id = meta
                     .get("agent_id")
                     .and_then(Value::as_str)
@@ -578,9 +694,7 @@ impl ProxyEngine {
                     .get("idempotency_key")
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
-                    .unwrap_or_else(|| {
-                        format!("idem_{}", &Uuid::new_v4().simple().to_string()[..12])
-                    });
+                    .unwrap_or_else(|| format!("idem_{}", short_uuid(12)));
 
                 match self
                     .execute_tool_call(ToolCallInput {
@@ -977,78 +1091,128 @@ impl ProxyEngine {
             let snap_args = self
                 .classifier
                 .build_snapshot_args(comp_cfg, &pending.request_json);
-            if let Ok(snap_res) = self
+            match self
                 .dispatcher
                 .fetch_snapshot(upstream, snap_tool, &snap_args)
                 .await
             {
-                let live_etag = snap_res.etag.clone().unwrap_or_else(|| {
-                    let target = snap_res.body.get("row").unwrap_or(&snap_res.body);
-                    ConcurrencyGuard::compute_etag(target)
-                });
-                before_snapshot = Some(snap_res.body.clone());
+                Ok(snap_res) => {
+                    let live_etag = snap_res.etag.clone().unwrap_or_else(|| {
+                        let target = snap_res.body.get("row").unwrap_or(&snap_res.body);
+                        ConcurrencyGuard::compute_etag(target)
+                    });
+                    before_snapshot = Some(snap_res.body.clone());
 
-                if let Some(ref rk) = resource_key {
-                    let recorded = self
-                        .store
-                        .latest_read_snapshot(&pending.run_id, rk)
-                        .await?
-                        .map(|s| s.etag_hash);
-
-                    if let Err(conc_err) = ConcurrencyGuard::check_read_match(
-                        recorded.as_deref(),
-                        &live_etag,
-                        rk,
-                        require_fresh_read,
-                    ) {
-                        let latency_ms = start.elapsed().as_millis() as i64;
-                        let err_payload = json!({
-                            "concurrency_conflict": true,
-                            "error": conc_err.to_string(),
-                            "live_state": snap_res.body,
-                            "live_etag": live_etag,
-                            "recorded_etag": recorded,
-                        });
-                        let (tx, rcpt) = self
+                    if let Some(ref rk) = resource_key {
+                        let recorded = self
                             .store
-                            .finalize_transaction_and_sign(
-                                FinalizeTx {
-                                    tx_id: pending.id,
-                                    status: TxStatus::Conflict,
-                                    before_snapshot_json: before_snapshot,
-                                    after_result_json: Some(err_payload.clone()),
-                                    resource_key: resource_key.clone(),
-                                    resource_etag: Some(live_etag),
-                                    compensator_json: None,
-                                    latency_ms,
-                                    redacted_count: 0,
-                                    redacted_types: Vec::new(),
-                                    increment_writes: 0,
-                                    increment_spend_cents: 0,
-                                    next_run_status: Some(RunStatus::Conflict),
-                                },
-                                self.policy_hash(),
-                                &self.receipt_engine,
-                            )
-                            .await?;
+                            .latest_read_snapshot(&pending.run_id, rk)
+                            .await?
+                            .map(|s| s.etag_hash);
 
-                        let code = match conc_err {
-                            ConcurrencyError::StaleRead { .. }
-                            | ConcurrencyError::MissingReadSnapshot { .. }
-                            | ConcurrencyError::RollbackConflict { .. } => -32010,
-                        };
-                        return Ok(ToolExecutionOutcome {
-                            run_id: tx.run_id.clone(),
-                            tx,
-                            receipt_id: rcpt.id,
-                            receipt_signature: rcpt.signature_ed25519,
-                            result_payload: err_payload,
-                            is_error: true,
-                            rpc_error_code: Some(code),
-                            rpc_error_message: Some(conc_err.to_string()),
-                            input_required: false,
-                        });
+                        if let Err(conc_err) = ConcurrencyGuard::check_read_match(
+                            recorded.as_deref(),
+                            &live_etag,
+                            rk,
+                            require_fresh_read,
+                        ) {
+                            let latency_ms = start.elapsed().as_millis() as i64;
+                            let err_payload = json!({
+                                "concurrency_conflict": true,
+                                "error": conc_err.to_string(),
+                                "live_state": snap_res.body,
+                                "live_etag": live_etag,
+                                "recorded_etag": recorded,
+                            });
+                            let (tx, rcpt) = self
+                                .store
+                                .finalize_transaction_and_sign(
+                                    FinalizeTx {
+                                        tx_id: pending.id,
+                                        status: TxStatus::Conflict,
+                                        before_snapshot_json: before_snapshot,
+                                        after_result_json: Some(err_payload.clone()),
+                                        resource_key: resource_key.clone(),
+                                        resource_etag: Some(live_etag),
+                                        compensator_json: None,
+                                        latency_ms,
+                                        redacted_count: 0,
+                                        redacted_types: Vec::new(),
+                                        increment_writes: 0,
+                                        increment_spend_cents: 0,
+                                        next_run_status: Some(RunStatus::Conflict),
+                                    },
+                                    self.policy_hash(),
+                                    &self.receipt_engine,
+                                )
+                                .await?;
+
+                            let code = match conc_err {
+                                ConcurrencyError::StaleRead { .. }
+                                | ConcurrencyError::MissingReadSnapshot { .. }
+                                | ConcurrencyError::RollbackConflict { .. } => -32010,
+                            };
+                            return Ok(ToolExecutionOutcome {
+                                run_id: tx.run_id.clone(),
+                                tx,
+                                receipt_id: rcpt.id,
+                                receipt_signature: rcpt.signature_ed25519,
+                                result_payload: err_payload,
+                                is_error: true,
+                                rpc_error_code: Some(code),
+                                rpc_error_message: Some(conc_err.to_string()),
+                                input_required: false,
+                            });
+                        }
                     }
+                }
+                Err(
+                    err @ (UpstreamDispatchError::Timeout(_)
+                    | UpstreamDispatchError::Transport(_)),
+                ) if require_fresh_read => {
+                    // Fail closed before mutating external state when required snapshot read fails.
+                    let latency_ms = start.elapsed().as_millis() as i64;
+                    let err_payload = json!({
+                        "snapshot_failed": true,
+                        "error": err.to_string(),
+                    });
+                    let (tx, rcpt) = self
+                        .store
+                        .finalize_transaction_and_sign(
+                            FinalizeTx {
+                                tx_id: pending.id,
+                                status: TxStatus::Blocked,
+                                before_snapshot_json: None,
+                                after_result_json: Some(err_payload.clone()),
+                                resource_key,
+                                resource_etag: None,
+                                compensator_json: None,
+                                latency_ms,
+                                redacted_count: 0,
+                                redacted_types: Vec::new(),
+                                increment_writes: 0,
+                                increment_spend_cents: 0,
+                                next_run_status: Some(RunStatus::Failed),
+                            },
+                            self.policy_hash(),
+                            &self.receipt_engine,
+                        )
+                        .await?;
+                    return Ok(ToolExecutionOutcome {
+                        run_id: tx.run_id.clone(),
+                        tx,
+                        receipt_id: rcpt.id,
+                        receipt_signature: rcpt.signature_ed25519,
+                        result_payload: err_payload,
+                        is_error: true,
+                        rpc_error_code: Some(-32002),
+                        rpc_error_message: Some(err.to_string()),
+                        input_required: false,
+                    });
+                }
+                Err(_) => {
+                    // Pre-creation snapshot tools (e.g. get_ticket before create_ticket) legitimately
+                    // fail with Rejected before the row exists; proceed safely when fresh read isn't required.
                 }
             }
         }
@@ -1144,8 +1308,9 @@ impl ProxyEngine {
                     input_required: false,
                 })
             }
-            Err(UpstreamDispatchError::Timeout(msg)) => {
-                // Non-negotiable rule: upstream timeouts transition to UNRESOLVED with reconciliation metadata.
+            Err(UpstreamDispatchError::Timeout(msg) | UpstreamDispatchError::Transport(msg)) => {
+                // Non-negotiable invariant: upstream timeouts and mid-flight connection drops
+                // transition to UNRESOLVED with reconciliation metadata (never silently COMMITTED or deleted).
                 let latency_ms = start.elapsed().as_millis() as i64;
                 let unresolved_payload = json!({
                     "reconciliation_required": true,
@@ -1439,7 +1604,7 @@ impl ProxyEngine {
             .await
             .map_err(|e| ProxyError::Demo(e.to_string()))?;
 
-        let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let run_id = format!("run_{}", short_uuid(8));
         let agent_id = match scenario {
             DemoScenario::Standard => "billing-triage-agent",
             DemoScenario::HumanConflict => "crm-sync-agent",
@@ -1725,11 +1890,15 @@ impl ProxyEngine {
                     .map(|c| format!("{} (servers: {})", c.tool_name, c.servers.join(", ")))
                     .collect::<Vec<_>>()
                     .join("; ");
+                let first_tool = collisions
+                    .first()
+                    .map(|c| c.tool_name.as_str())
+                    .unwrap_or("unknown");
                 let _ = self
                     .record_schema_block_receipt(
                         &security_run_id,
                         "multi-server",
-                        &collisions[0].tool_name,
+                        first_tool,
                         AlertType::Unpinned,
                         None,
                         "shadowing-collision",
@@ -1984,8 +2153,8 @@ impl ProxyEngine {
                     "lock:{}:{}:{}:{}",
                     server,
                     tool_name,
-                    &incoming_hash[..incoming_hash.len().min(12)],
-                    &Uuid::new_v4().simple().to_string()[..8]
+                    safe_prefix(incoming_hash, 12),
+                    short_uuid(8)
                 ),
                 tool_name: format!("schema_lock:{tool_name}"),
                 lane: Lane::L3,

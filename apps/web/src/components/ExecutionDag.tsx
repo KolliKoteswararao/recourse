@@ -199,7 +199,7 @@ export function ExecutionDag({
   }, [transactions, readSnapshots, selectedTxId]);
 
   return (
-    <div className="h-[540px] w-full rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+    <div className="h-[540px] w-full select-none rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
       <ReactFlow
         nodes={nodes}
         edges={edges}

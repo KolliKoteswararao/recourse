@@ -117,7 +117,7 @@ impl SqlSnapshotPlanner {
         }
         let assignments: Vec<String> = keys
             .into_iter()
-            .map(|k| format!("{k} = {}", sql_literal(&obj[k])))
+            .filter_map(|k| obj.get(k).map(|v| format!("{k} = {}", sql_literal(v))))
             .collect();
         Some(format!(
             "UPDATE {table} SET {} WHERE id = {};",
@@ -272,7 +272,10 @@ impl CompensatorEngine {
                             });
                         }
                     }
-                    Err(UpstreamDispatchError::Timeout(msg)) => {
+                    Err(
+                        UpstreamDispatchError::Timeout(msg)
+                        | UpstreamDispatchError::Transport(msg),
+                    ) => {
                         return self
                             .mark_unresolved_during_rollback(run_id, &tx, &spec, &msg, steps)
                             .await;
@@ -331,7 +334,9 @@ impl CompensatorEngine {
                         error: None,
                     });
                 }
-                Err(UpstreamDispatchError::Timeout(msg)) => {
+                Err(
+                    UpstreamDispatchError::Timeout(msg) | UpstreamDispatchError::Transport(msg),
+                ) => {
                     return self
                         .mark_unresolved_during_rollback(run_id, &tx, &spec, &msg, steps)
                         .await;
@@ -510,7 +515,7 @@ impl CompensatorEngine {
                     run_status,
                 })
             }
-            Err(UpstreamDispatchError::Timeout(msg)) => {
+            Err(UpstreamDispatchError::Timeout(msg) | UpstreamDispatchError::Transport(msg)) => {
                 let (updated_tx, receipt) = self
                     .store
                     .transition_transaction_and_sign(

@@ -228,11 +228,98 @@ impl RecourseStore {
         let max_conns = if is_memory { 1 } else { 8 };
         let pool = SqlitePoolOptions::new()
             .max_connections(max_conns)
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA synchronous = NORMAL;")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA busy_timeout = 5000;")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA foreign_keys = ON;")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect_with(options)
+            .await?;
+
+        // Explicitly ensure WAL journal mode on file-backed SQLite databases (returns "memory" on :memory:).
+        sqlx::query("PRAGMA journal_mode = WAL;")
+            .execute(&pool)
             .await?;
 
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
+    }
+
+    /// Checkpoints the SQLite WAL journal back into the main database file and truncates `-wal`.
+    pub async fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Closes the underlying SQLite connection pool after draining in-flight queries.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Recovers any transactions left in `PENDING` state after an abrupt crash/kill by
+    /// transitioning them to `UNRESOLVED` with a chained signed receipt so operators can
+    /// inspect and reconcile them safely. Never marks orphaned writes `COMMITTED` or deletes them.
+    pub async fn recover_in_flight_transactions(
+        &self,
+        policy_hash: &str,
+        engine: &ReceiptEngine,
+    ) -> Result<usize, StoreError> {
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query(
+            "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
+                    before_snapshot_json, after_result_json, resource_key, resource_etag,
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
+             FROM transactions
+             WHERE status = 'PENDING'
+             ORDER BY run_id ASC, seq_no ASC",
+        )
+        .fetch_all(&mut *db_tx)
+        .await?;
+
+        let now_str = Utc::now().to_rfc3339();
+        let mut recovered = 0usize;
+        for row in rows {
+            let mut tx_rec = row_to_tx(row)?;
+            let unresolved_payload = serde_json::json!({
+                "reconciliation_required": true,
+                "idempotency_key": tx_rec.idempotency_key,
+                "reason": "process restarted while transaction was PENDING in WAL",
+            });
+            tx_rec.status = TxStatus::Unresolved;
+            tx_rec.after_result_json = Some(unresolved_payload);
+            let after_str = tx_rec.after_result_json.as_ref().map(canonical_json_string);
+
+            sqlx::query("UPDATE transactions SET status = 'UNRESOLVED', after_result_json = ? WHERE id = ?")
+                .bind(&after_str)
+                .bind(&tx_rec.id)
+                .execute(&mut *db_tx)
+                .await?;
+
+            sqlx::query(
+                "UPDATE runs SET status = 'FAILED', updated_at = ? WHERE id = ? AND status = 'ACTIVE'",
+            )
+            .bind(&now_str)
+            .bind(&tx_rec.run_id)
+            .execute(&mut *db_tx)
+            .await?;
+
+            insert_chained_receipt(&mut db_tx, &tx_rec, policy_hash, engine).await?;
+            recovered += 1;
+        }
+
+        db_tx.commit().await?;
+        Ok(recovered)
     }
 
     pub async fn in_memory() -> Result<Self, StoreError> {
@@ -251,7 +338,7 @@ impl RecourseStore {
     ) -> Result<RunRecord, StoreError> {
         let id = run_id
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("run_{}", &Uuid::new_v4().simple().to_string()[..8]));
+            .unwrap_or_else(|| format!("run_{}", short_uuid(8)));
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
@@ -286,10 +373,30 @@ impl RecourseStore {
         agent_id: &str,
         delegator_id: &str,
     ) -> Result<RunRecord, StoreError> {
-        if let Some(existing) = self.get_run(run_id).await? {
-            return Ok(existing);
-        }
-        self.create_run(Some(run_id), agent_id, delegator_id).await
+        let now_str = Utc::now().to_rfc3339();
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO runs (id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, tainted, created_at, updated_at)
+             VALUES (?, ?, ?, 'ACTIVE', 0, 0, 0, ?, ?)",
+        )
+        .bind(run_id)
+        .bind(agent_id)
+        .bind(delegator_id)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&mut *db_tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, tainted, created_at, updated_at
+             FROM runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *db_tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("run `{run_id}`")))?;
+        db_tx.commit().await?;
+        row_to_run(row)
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
@@ -378,7 +485,8 @@ impl RecourseStore {
         .bind(run_id)
         .fetch_one(&self.pool)
         .await?;
-        Ok(row.get("cnt"))
+        let cnt: i64 = row.try_get("cnt")?;
+        Ok(cnt)
     }
 
     pub async fn count_identical_calls(
@@ -398,16 +506,18 @@ impl RecourseStore {
         .fetch_one(&self.pool)
         .await?;
 
-        let cnt: i64 = row.get("cnt");
+        let cnt: i64 = row.try_get("cnt")?;
         Ok(cnt.max(0) as u64)
     }
 
     /// Writes a `PENDING` transaction record into the SQLite WAL *before* executing any upstream call.
+    /// Uses `BEGIN IMMEDIATE` so concurrent writers serialize cleanly on `busy_timeout` instead of
+    /// triggering SQLite snapshot-upgrade `SQLITE_BUSY` deadlocks or `seq_no` collisions.
     pub async fn begin_pending_transaction(
         &self,
         input: NewPendingTx,
     ) -> Result<TransactionRecord, StoreError> {
-        let mut db_tx = self.pool.begin().await?;
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let seq_row = sqlx::query(
             "SELECT COALESCE(MAX(seq_no), 0) + 1 AS next_seq FROM transactions WHERE run_id = ?",
@@ -415,9 +525,9 @@ impl RecourseStore {
         .bind(&input.run_id)
         .fetch_one(&mut *db_tx)
         .await?;
-        let seq_no: i64 = seq_row.get("next_seq");
+        let seq_no: i64 = seq_row.try_get("next_seq")?;
 
-        let id = format!("tx_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let id = format!("tx_{}", short_uuid(12));
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let canonical_req = canonical_json_string(&input.request_json);
@@ -463,14 +573,14 @@ impl RecourseStore {
     }
 
     /// Atomically updates a `PENDING` transaction to its outcome state, updates blast-radius
-    /// counters, and appends an Ed25519-signed hash-chained receipt.
+    /// counters, and appends an Ed25519-signed hash-chained receipt inside a `BEGIN IMMEDIATE` transaction.
     pub async fn finalize_transaction_and_sign(
         &self,
         fin: FinalizeTx,
         policy_hash: &str,
         engine: &ReceiptEngine,
     ) -> Result<(TransactionRecord, Receipt), StoreError> {
-        let mut db_tx = self.pool.begin().await?;
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let existing = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
@@ -570,7 +680,7 @@ impl RecourseStore {
     }
 
     /// Transitions an existing transaction (e.g. `STAGED -> APPROVED|REJECTED`, `COMMITTED -> ROLLED_BACK|CONFLICT`)
-    /// and appends a new cryptographic receipt preserving the full hash chain.
+    /// and appends a new cryptographic receipt preserving the full hash chain inside a `BEGIN IMMEDIATE` transaction.
     pub async fn transition_transaction_and_sign(
         &self,
         tx_id: &str,
@@ -580,7 +690,7 @@ impl RecourseStore {
         policy_hash: &str,
         engine: &ReceiptEngine,
     ) -> Result<(TransactionRecord, Receipt), StoreError> {
-        let mut db_tx = self.pool.begin().await?;
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let row = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
@@ -692,7 +802,7 @@ impl RecourseStore {
         resource_key: &str,
         etag_hash: &str,
     ) -> Result<ReadSnapshotRecord, StoreError> {
-        let id = format!("snap_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let id = format!("snap_{}", short_uuid(12));
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
@@ -830,7 +940,7 @@ impl RecourseStore {
         &self,
         input: NewSchemaAlert,
     ) -> Result<SchemaAlertRecord, StoreError> {
-        let id = format!("alrt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let id = format!("alrt_{}", short_uuid(12));
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let pinned_str = input
@@ -966,7 +1076,7 @@ impl RecourseStore {
     }
 
     pub async fn clear_demo_records(&self) -> Result<(), StoreError> {
-        let mut db_tx = self.pool.begin().await?;
+        let mut db_tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM schema_alerts")
             .execute(&mut *db_tx)
             .await?;
@@ -1047,18 +1157,22 @@ where
     }
 }
 
+fn short_uuid(len: usize) -> String {
+    Uuid::new_v4().simple().to_string().chars().take(len).collect()
+}
+
 fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<RunRecord, StoreError> {
-    let status_str: String = row.get("status");
-    let created_str: String = row.get("created_at");
-    let updated_str: String = row.get("updated_at");
-    let tainted_int: i64 = row.get("tainted");
+    let status_str: String = row.try_get("status")?;
+    let created_str: String = row.try_get("created_at")?;
+    let updated_str: String = row.try_get("updated_at")?;
+    let tainted_int: i64 = row.try_get("tainted")?;
     Ok(RunRecord {
-        id: row.get("id"),
-        agent_id: row.get("agent_id"),
-        delegator_id: row.get("delegator_id"),
+        id: row.try_get("id")?,
+        agent_id: row.try_get("agent_id")?,
+        delegator_id: row.try_get("delegator_id")?,
         status: RunStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
-        blast_writes_count: row.get("blast_writes_count"),
-        blast_spend_cents: row.get("blast_spend_cents"),
+        blast_writes_count: row.try_get("blast_writes_count")?,
+        blast_spend_cents: row.try_get("blast_spend_cents")?,
         tainted: tainted_int != 0,
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -1066,14 +1180,14 @@ fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<RunRecord, StoreError> {
 }
 
 fn row_to_tx(row: sqlx::sqlite::SqliteRow) -> Result<TransactionRecord, StoreError> {
-    let lane_str: String = row.get("lane");
-    let status_str: String = row.get("status");
-    let req_str: String = row.get("request_json");
-    let before_str: Option<String> = row.get("before_snapshot_json");
-    let after_str: Option<String> = row.get("after_result_json");
-    let comp_str: Option<String> = row.get("compensator_json");
-    let redacted_types_str: Option<String> = row.get("redacted_types_json");
-    let created_str: String = row.get("created_at");
+    let lane_str: String = row.try_get("lane")?;
+    let status_str: String = row.try_get("status")?;
+    let req_str: String = row.try_get("request_json")?;
+    let before_str: Option<String> = row.try_get("before_snapshot_json")?;
+    let after_str: Option<String> = row.try_get("after_result_json")?;
+    let comp_str: Option<String> = row.try_get("compensator_json")?;
+    let redacted_types_str: Option<String> = row.try_get("redacted_types_json")?;
+    let created_str: String = row.try_get("created_at")?;
 
     let redacted_types: Vec<String> = match redacted_types_str {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(&s)?,
@@ -1081,70 +1195,70 @@ fn row_to_tx(row: sqlx::sqlite::SqliteRow) -> Result<TransactionRecord, StoreErr
     };
 
     Ok(TransactionRecord {
-        id: row.get("id"),
-        run_id: row.get("run_id"),
-        seq_no: row.get("seq_no"),
-        idempotency_key: row.get("idempotency_key"),
-        tool_name: row.get("tool_name"),
+        id: row.try_get("id")?,
+        run_id: row.try_get("run_id")?,
+        seq_no: row.try_get("seq_no")?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        tool_name: row.try_get("tool_name")?,
         lane: Lane::parse(&lane_str).ok_or(StoreError::InvalidEnum(lane_str))?,
         status: TxStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
         request_json: serde_json::from_str(&req_str)?,
         before_snapshot_json: before_str.as_deref().map(serde_json::from_str).transpose()?,
         after_result_json: after_str.as_deref().map(serde_json::from_str).transpose()?,
-        resource_key: row.get("resource_key"),
-        resource_etag: row.get("resource_etag"),
+        resource_key: row.try_get("resource_key")?,
+        resource_etag: row.try_get("resource_etag")?,
         compensator_json: comp_str.as_deref().map(serde_json::from_str).transpose()?,
-        latency_ms: row.get("latency_ms"),
-        redacted_count: row.get("redacted_count"),
+        latency_ms: row.try_get("latency_ms")?,
+        redacted_count: row.try_get("redacted_count")?,
         redacted_types,
         created_at: parse_dt(&created_str)?,
     })
 }
 
 fn row_to_receipt(row: sqlx::sqlite::SqliteRow) -> Result<Receipt, StoreError> {
-    let created_str: String = row.get("created_at");
+    let created_str: String = row.try_get("created_at")?;
     Ok(Receipt {
-        id: row.get("id"),
-        tx_id: row.get("tx_id"),
-        run_id: row.get("run_id"),
-        seq_no: row.get("seq_no"),
-        policy_hash: row.get("policy_hash"),
-        prev_hash: row.get("prev_hash"),
-        payload_hash: row.get("payload_hash"),
-        signature_ed25519: row.get("signature_ed25519"),
-        public_key: row.get("public_key"),
+        id: row.try_get("id")?,
+        tx_id: row.try_get("tx_id")?,
+        run_id: row.try_get("run_id")?,
+        seq_no: row.try_get("seq_no")?,
+        policy_hash: row.try_get("policy_hash")?,
+        prev_hash: row.try_get("prev_hash")?,
+        payload_hash: row.try_get("payload_hash")?,
+        signature_ed25519: row.try_get("signature_ed25519")?,
+        public_key: row.try_get("public_key")?,
         created_at: parse_dt(&created_str)?,
     })
 }
 
 fn row_to_snapshot(row: sqlx::sqlite::SqliteRow) -> Result<ReadSnapshotRecord, StoreError> {
-    let captured_str: String = row.get("captured_at");
+    let captured_str: String = row.try_get("captured_at")?;
     Ok(ReadSnapshotRecord {
-        id: row.get("id"),
-        run_id: row.get("run_id"),
-        resource_key: row.get("resource_key"),
-        etag_hash: row.get("etag_hash"),
+        id: row.try_get("id")?,
+        run_id: row.try_get("run_id")?,
+        resource_key: row.try_get("resource_key")?,
+        etag_hash: row.try_get("etag_hash")?,
         captured_at: parse_dt(&captured_str)?,
     })
 }
 
 fn row_to_schema_alert(row: sqlx::sqlite::SqliteRow) -> Result<SchemaAlertRecord, StoreError> {
-    let alert_type_str: String = row.get("alert_type");
-    let status_str: String = row.get("status");
-    let pinned_schema_str: Option<String> = row.get("pinned_schema_json");
-    let incoming_schema_str: String = row.get("incoming_schema_json");
-    let diff_str: String = row.get("diff_json");
-    let created_str: String = row.get("created_at");
-    let resolved_str: Option<String> = row.get("resolved_at");
+    let alert_type_str: String = row.try_get("alert_type")?;
+    let status_str: String = row.try_get("status")?;
+    let pinned_schema_str: Option<String> = row.try_get("pinned_schema_json")?;
+    let incoming_schema_str: String = row.try_get("incoming_schema_json")?;
+    let diff_str: String = row.try_get("diff_json")?;
+    let created_str: String = row.try_get("created_at")?;
+    let resolved_str: Option<String> = row.try_get("resolved_at")?;
 
     Ok(SchemaAlertRecord {
-        id: row.get("id"),
-        server_name: row.get("server_name"),
-        tool_name: row.get("tool_name"),
+        id: row.try_get("id")?,
+        server_name: row.try_get("server_name")?,
+        tool_name: row.try_get("tool_name")?,
         alert_type: AlertType::parse(&alert_type_str)
             .ok_or(StoreError::InvalidEnum(alert_type_str))?,
-        pinned_hash: row.get("pinned_hash"),
-        incoming_hash: row.get("incoming_hash"),
+        pinned_hash: row.try_get("pinned_hash")?,
+        incoming_hash: row.try_get("incoming_hash")?,
         pinned_schema_json: pinned_schema_str
             .as_deref()
             .map(serde_json::from_str)
@@ -1152,7 +1266,7 @@ fn row_to_schema_alert(row: sqlx::sqlite::SqliteRow) -> Result<SchemaAlertRecord
         incoming_schema_json: serde_json::from_str(&incoming_schema_str)?,
         diff_json: serde_json::from_str(&diff_str)?,
         status: AlertStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
-        receipt_id: row.get("receipt_id"),
+        receipt_id: row.try_get("receipt_id")?,
         created_at: parse_dt(&created_str)?,
         resolved_at: resolved_str.as_deref().map(parse_dt).transpose()?,
     })
@@ -1291,5 +1405,136 @@ mod tests {
             err,
             recourse_core::ConcurrencyError::StaleRead { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_10_writes_zero_sqlite_busy_and_valid_hash_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recourse_concurrent.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let store = RecourseStore::connect(&db_url).await.unwrap();
+        let engine = ReceiptEngine::generate();
+
+        // Confirm explicit PRAGMAs are active on pool connections
+        let mode: String = sqlx::query("PRAGMA journal_mode;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        let sync: i64 = sqlx::query("PRAGMA synchronous;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        let busy: i64 = sqlx::query("PRAGMA busy_timeout;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        let fk: i64 = sqlx::query("PRAGMA foreign_keys;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        assert_eq!(sync, 1); // NORMAL
+        assert_eq!(busy, 5000);
+        assert_eq!(fk, 1);
+
+        let mut handles = Vec::new();
+        for i in 0..10usize {
+            let s = store.clone();
+            let e = engine.clone();
+            handles.push(tokio::spawn(async move {
+                let run = s.ensure_run("run_concurrent_10", "agent_conc", "ops").await?;
+                let pending = s
+                    .begin_pending_transaction(NewPendingTx {
+                        run_id: run.id.clone(),
+                        idempotency_key: format!("conc_idem_{i}"),
+                        tool_name: "create_ticket".to_string(),
+                        lane: Lane::L1,
+                        request_json: json!({ "idx": i }),
+                        resource_key: Some(format!("tickets:item_{i}")),
+                    })
+                    .await?;
+                s.finalize_transaction_and_sign(
+                    FinalizeTx {
+                        tx_id: pending.id,
+                        status: TxStatus::Committed,
+                        before_snapshot_json: None,
+                        after_result_json: Some(json!({ "ok": true, "idx": i })),
+                        resource_key: Some(format!("tickets:item_{i}")),
+                        resource_etag: Some(format!("etag_{i}")),
+                        compensator_json: None,
+                        latency_ms: 1,
+                        redacted_count: 0,
+                        redacted_types: Vec::new(),
+                        increment_writes: 1,
+                        increment_spend_cents: 0,
+                        next_run_status: None,
+                    },
+                    "policy_conc_v1",
+                    &e,
+                )
+                .await
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("task join").expect("zero SQLITE_BUSY errors");
+        }
+
+        let report = store.verify_run_chain("run_concurrent_10").await.unwrap();
+        assert!(report.valid, "hash chain must be unbroken: {:?}", report);
+        assert_eq!(report.checked_count, 10);
+
+        let run = store.get_run("run_concurrent_10").await.unwrap().unwrap();
+        assert_eq!(run.blast_writes_count, 10);
+
+        store.checkpoint_wal().await.unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_marks_leftover_pending_as_unresolved() {
+        let store = RecourseStore::in_memory().await.unwrap();
+        let engine = ReceiptEngine::generate();
+        let run = store
+            .create_run(Some("run_crash_1"), "agent_crash", "ops")
+            .await
+            .unwrap();
+        let pending = store
+            .begin_pending_transaction(NewPendingTx {
+                run_id: run.id.clone(),
+                idempotency_key: "crash_idem_1".to_string(),
+                tool_name: "update_row".to_string(),
+                lane: Lane::L1,
+                request_json: json!({ "id": "cust_42" }),
+                resource_key: Some("postgres:customers:cust_42".to_string()),
+            })
+            .await
+            .unwrap();
+
+        let recovered = store
+            .recover_in_flight_transactions("policy_v1", &engine)
+            .await
+            .unwrap();
+        assert_eq!(recovered, 1);
+
+        let tx = store.get_transaction(&pending.id).await.unwrap().unwrap();
+        assert_eq!(tx.status, TxStatus::Unresolved);
+        assert_eq!(
+            tx.after_result_json.unwrap()["reconciliation_required"],
+            json!(true)
+        );
+        let updated_run = store.get_run(&run.id).await.unwrap().unwrap();
+        assert_eq!(updated_run.status, RunStatus::Failed);
+        let report = store.verify_run_chain(&run.id).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.checked_count, 1);
     }
 }

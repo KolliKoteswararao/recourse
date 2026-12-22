@@ -1038,3 +1038,177 @@ async fn cross_server_tool_shadowing_rejected_on_tools_list() {
     assert!(verify.valid);
     assert_eq!(verify.checked_count, 1);
 }
+
+struct TransportDropDispatcher;
+
+#[async_trait]
+impl UpstreamDispatcher for TransportDropDispatcher {
+    async fn call_tool(
+        &self,
+        _upstream: &str,
+        _tool: &str,
+        _args: &Value,
+        _idempotency_key: &str,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        Err(UpstreamDispatchError::Transport(
+            "simulated TCP reset mid-flight".into(),
+        ))
+    }
+
+    async fn fetch_snapshot(
+        &self,
+        _upstream: &str,
+        _snapshot_tool: &str,
+        _snapshot_args: &Value,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        Ok(UpstreamCallResult {
+            body: json!({ "row": { "tier": "pro" } }),
+            etag: Some("snap_etag_drop".to_string()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn mid_flight_transport_drop_on_l1_write_transitions_to_unresolved() {
+    let raw = include_str!("../../../recourse.toml");
+    let cfg = RecourseConfig::from_toml_str(raw).unwrap();
+    let store = RecourseStore::in_memory().await.unwrap();
+    let classifier = LaneClassifier::new(cfg.clone());
+    let engine = ProxyEngine::with_dispatcher(
+        cfg,
+        store.clone(),
+        ReceiptEngine::generate(),
+        None,
+        Arc::new(TransportDropDispatcher),
+        classifier,
+    );
+
+    store
+        .create_run(Some("run_drop"), "agent_drop", "ops")
+        .await
+        .unwrap();
+    store
+        .record_read_snapshot("run_drop", "postgres:customers:cust_42", "snap_etag_drop")
+        .await
+        .unwrap();
+
+    let outcome = engine
+        .execute_tool_call(ToolCallInput {
+            run_id: "run_drop".to_string(),
+            agent_id: "agent_drop".to_string(),
+            delegator_id: "ops".to_string(),
+            idempotency_key: "drop_idem_1".to_string(),
+            tool_name: "update_row".to_string(),
+            args: json!({ "table": "customers", "id": "cust_42", "values": { "tier": "pro" } }),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.tx.status, TxStatus::Unresolved);
+    assert_eq!(outcome.rpc_error_code, Some(-32004));
+    assert_eq!(
+        outcome.result_payload["reconciliation_required"],
+        json!(true)
+    );
+    let run = store.get_run("run_drop").await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Failed);
+}
+
+#[tokio::test]
+async fn ten_simultaneous_tool_calls_have_zero_sqlite_busy_and_valid_hash_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("recourse_proxy_conc.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let raw = include_str!("../../../recourse.toml");
+    let cfg = RecourseConfig::from_toml_str(raw).unwrap();
+    let store = RecourseStore::connect(&db_url).await.unwrap();
+    let demo = DemoUpstream::in_memory().await.unwrap();
+    let engine = Arc::new(ProxyEngine::new(
+        cfg,
+        store.clone(),
+        ReceiptEngine::generate(),
+        Some(demo),
+    ));
+    let app = build_router(engine.clone());
+
+    let run_id = "run_proxy_concurrent_10";
+    let mut handles = Vec::new();
+    for i in 0..10usize {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            post_json(
+                &app_clone,
+                "/mcp",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_ticket",
+                        "arguments": {
+                            "customer_id": format!("cust_{i}"),
+                            "subject": format!("Concurrent ticket #{i}"),
+                            "priority": "normal"
+                        },
+                        "_meta": {
+                            "run_id": run_id,
+                            "idempotency_key": format!("proxy_conc_{i}")
+                        }
+                    }
+                }),
+            )
+            .await
+        }));
+    }
+
+    for (i, h) in handles.into_iter().enumerate() {
+        let (status, body) = h.await.expect("task joined");
+        assert_eq!(status, StatusCode::OK, "call {i} failed: {body}");
+        assert!(
+            body.get("error").is_none(),
+            "call {i} returned unexpected RPC error: {body}"
+        );
+    }
+
+    let (sv, rv) = get_json(&app, &format!("/api/v1/runs/{run_id}/verify")).await;
+    assert_eq!(sv, StatusCode::OK);
+    assert_eq!(rv["valid"], json!(true), "broken chain: {rv}");
+    assert_eq!(rv["checked_count"], json!(10));
+
+    let run = store.get_run(run_id).await.unwrap().unwrap();
+    assert_eq!(run.blast_writes_count, 10);
+}
+
+#[tokio::test]
+async fn malformed_jsonrpc_and_unicode_inputs_return_clean_errors_without_panic() {
+    let (engine, _demo) = setup_test_engine().await;
+    let app = build_router(engine);
+
+    // Non-object JSON-RPC body returns clean HTTP 400 / -32600
+    let (s_arr, r_arr) = post_json(&app, "/mcp", json!(["not", "an", "object"])).await;
+    assert_eq!(s_arr, StatusCode::BAD_REQUEST);
+    assert_eq!(r_arr["error"]["code"], json!(-32600));
+
+    // Length-changing Unicode before SSRF URL blocks cleanly without panic
+    let (s_uni, r_uni) = post_json(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "create_ticket",
+                "arguments": {
+                    "customer_id": "cust_42",
+                    "subject": "İ http://169.254.169.254/latest/meta-data/"
+                },
+                "_meta": { "run_id": "run_unicode_guard", "idempotency_key": "uni_1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s_uni, StatusCode::OK);
+    assert_eq!(r_uni["error"]["code"], json!(-32011));
+}

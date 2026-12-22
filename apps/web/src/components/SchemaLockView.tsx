@@ -187,7 +187,7 @@ export function SchemaLockView({
                 <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                   Word-Level Description Diff (Never Sent to LLM Context)
                 </div>
-                <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono text-[12px] leading-relaxed">
+                <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 pb-2 font-mono text-[12px] leading-relaxed">
                   {selectedAlert.diff_json.description_diff.map((tok, idx) => (
                     <span
                       key={idx}
@@ -218,7 +218,7 @@ export function SchemaLockView({
 
             {/* Signed Ed25519 Block Receipt */}
             {blockedReceipt && (
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono text-[11px]">
+              <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 pb-2 font-mono text-[11px]">
                 <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                   <span>Ed25519 Block Receipt ({blockedReceipt.id})</span>
                   <span className="text-[#10B981]">SIGNED EVIDENCE</span>
@@ -288,7 +288,7 @@ export function SchemaLockView({
 
       {/* Split Grid: Pinned Tools + Stripped L3 Tools / Alert History */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <div className="overflow-hidden rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:col-span-8">
+        <div className="select-text overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2 xl:col-span-8">
           <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2 font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
             Pinned Tool Schemas (recourse.lock)
           </div>

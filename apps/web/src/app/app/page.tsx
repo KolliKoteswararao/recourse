@@ -955,7 +955,7 @@ export default function ControlPlanePage() {
                 )}
 
                 {canvasView === "waterfall" ? (
-                  <div className="overflow-hidden rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+                  <div className="select-text overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2">
                     <table className="w-full border-collapse text-left">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
@@ -1227,7 +1227,7 @@ export default function ControlPlanePage() {
                 </button>
               </div>
 
-              <div className="overflow-hidden rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+              <div className="select-text overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2">
                 <table className="w-full border-collapse text-left font-mono text-[11px]">
                   <thead>
                     <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[10px] uppercase tracking-wider text-[var(--text-muted)]">

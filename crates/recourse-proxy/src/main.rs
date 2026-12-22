@@ -3,13 +3,15 @@ use recourse_core::RecourseConfig;
 use recourse_proxy::demo::DemoUpstream;
 use recourse_proxy::proxy::ProxyEngine;
 use recourse_proxy::server::{
-    build_router_with_security, load_or_generate_receipt_engine, resolve_bind_addr_and_auth,
+    build_router_with_security_and_shutdown, load_or_generate_receipt_engine,
+    resolve_bind_addr_and_auth,
 };
 use recourse_proxy::stdio::run_stdio_loop;
 use recourse_store::RecourseStore;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::info;
+use tokio::sync::watch;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -145,19 +147,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cfg = RecourseConfig::from_file(&config)?;
             let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
             let receipt_engine =
-                load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref())?;
             let demo = if with_demo_upstream {
                 Some(DemoUpstream::connect("sqlite://recourse_demo_upstream.db?mode=rwc").await?)
             } else {
                 None
             };
 
-            let engine = Arc::new(ProxyEngine::new(cfg.clone(), store, receipt_engine, demo));
+            let engine = Arc::new(ProxyEngine::new(
+                cfg.clone(),
+                store.clone(),
+                receipt_engine,
+                demo,
+            ));
+
+            // Crash-safety: recover any orphaned PENDING transactions left in WAL after an abrupt exit.
+            let recovered = store
+                .recover_in_flight_transactions(engine.policy_hash(), &engine.receipt_engine)
+                .await?;
+            if recovered > 0 {
+                warn!(
+                    recovered,
+                    "recovered orphaned PENDING WAL transaction(s) to UNRESOLVED on startup"
+                );
+            }
 
             if stdio {
                 info!("Recourse proxy running in stdio mode (MCP 2025-11-25)");
-                run_stdio_loop(engine).await?;
-                return Ok(());
+                let res = run_stdio_loop(engine).await;
+                if let Err(err) = store.checkpoint_wal().await {
+                    warn!(error = %err, "SQLite WAL checkpoint on stdio exit failed");
+                }
+                store.close().await;
+                return Ok(res?);
             }
 
             let (addr, effective_token) = resolve_bind_addr_and_auth(
@@ -167,10 +189,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 admin_token.as_deref(),
             )?;
 
-            let router = build_router_with_security(engine, effective_token);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let router =
+                build_router_with_security_and_shutdown(engine, effective_token, shutdown_rx);
             let listener = tokio::net::TcpListener::bind(addr).await?;
             info!(%addr, with_demo_upstream, "Recourse HTTP MCP proxy & Control Plane API listening");
-            axum::serve(listener, router).await?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+                .await?;
+
+            info!("HTTP server drained; checkpointing SQLite WAL before exit");
+            if let Err(err) = store.checkpoint_wal().await {
+                warn!(error = %err, "SQLite WAL checkpoint on shutdown failed");
+            }
+            store.close().await;
         }
         Commands::Runs { config, limit } => {
             let cfg = RecourseConfig::from_file(&config)?;
@@ -195,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cfg = RecourseConfig::from_file(&config)?;
             let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
             let receipt_engine =
-                load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref())?;
             let demo = if cfg
                 .upstreams
                 .values()
@@ -232,7 +264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cfg = RecourseConfig::from_file(&config)?;
                 let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
                 let receipt_engine =
-                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref())?;
                 let demo = if cfg
                     .upstreams
                     .values()
@@ -257,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cfg = RecourseConfig::from_file(&config)?;
                 let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
                 let receipt_engine =
-                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref())?;
                 let engine = ProxyEngine::new(cfg, store, receipt_engine, None);
                 let res = engine.reject_staged(&tx_id, reason.as_deref()).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -271,7 +303,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cfg = RecourseConfig::from_file(&config)?;
                 let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
                 let receipt_engine =
-                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref())?;
                 let demo = if cfg
                     .upstreams
                     .values()
@@ -292,14 +324,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.lockfile.path
                 );
                 for t in &lf.tools {
-                    println!("  {:<10} {:<16} {}", t.server, t.tool_name, &t.sha256[..16]);
+                    let prefix = t.sha256.get(..16).unwrap_or(&t.sha256);
+                    println!("  {:<10} {:<16} {}", t.server, t.tool_name, prefix);
                 }
             }
             LockAction::Verify { config } => {
                 let cfg = RecourseConfig::from_file(&config)?;
                 let store = RecourseStore::connect(&cfg.proxy.database_url).await?;
                 let receipt_engine =
-                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref());
+                    load_or_generate_receipt_engine(cfg.proxy.signing_key_env.as_deref())?;
                 let demo = if cfg
                     .upstreams
                     .values()
@@ -337,4 +370,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "failed to install Ctrl+C signal handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to install SIGTERM signal handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {
+            info!("received SIGINT (Ctrl+C); initiating graceful shutdown");
+        }
+        () = terminate => {
+            info!("received SIGTERM; initiating graceful shutdown");
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
 }
