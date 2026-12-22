@@ -120,7 +120,7 @@ export function ForensicInspector({
 
   if (!tx) {
     return (
-      <aside className="flex h-full w-full flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] lg:w-[440px]">
+      <aside className="flex w-full min-w-0 shrink-0 flex-col overflow-x-hidden border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:h-full xl:w-[380px] xl:border-t-0 xl:border-l 2xl:w-[440px]">
         <div className="flex h-11 items-center border-b border-[var(--border-hairline)] px-4">
           <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
             Forensic Inspector
@@ -137,7 +137,7 @@ export function ForensicInspector({
   const signingMsg = receipt ? buildSigningMessage(receipt) : null;
 
   return (
-    <aside className="flex h-full w-full shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] lg:w-[440px]">
+    <aside className="flex w-full min-w-0 shrink-0 flex-col overflow-x-hidden border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:h-full xl:w-[380px] xl:border-t-0 xl:border-l 2xl:w-[440px]">
       {/* Inspector Header */}
       <div className="border-b border-[var(--border-hairline)] px-4 py-3">
         <div className="flex items-center justify-between gap-2">

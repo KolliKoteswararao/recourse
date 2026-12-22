@@ -12,6 +12,7 @@ import {
   Layers,
   ListChecks,
   Lock,
+  Menu,
   Moon,
   Play,
   Plug,
@@ -20,6 +21,7 @@ import {
   ShieldCheck,
   Sun,
   Terminal,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -113,6 +115,7 @@ export default function ControlPlanePage() {
   const [lockOverview, setLockOverview] = useState<LockfileOverview | null>(null);
 
   const [simMenuOpen, setSimMenuOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -515,11 +518,19 @@ export default function ControlPlanePage() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Top Utility Bar (44px) */}
-      <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3">
-        <div className="flex items-center gap-3">
+      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            aria-label="Toggle navigation sidebar"
+            onClick={() => setSidebarOpen((o) => !o)}
+            className="inline-flex shrink-0 items-center justify-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:hidden"
+          >
+            <Menu className="h-3.5 w-3.5" strokeWidth={1.5} />
+          </button>
           <Link
             href="/"
-            className="flex items-center gap-2 text-[var(--text-primary)] hover:opacity-80"
+            className="flex shrink-0 items-center gap-2 text-[var(--text-primary)] hover:opacity-80"
           >
             <RecourseLogo className="h-4 w-4" />
             <span className="text-[13px] font-semibold tracking-tight">
@@ -657,9 +668,35 @@ export default function ControlPlanePage() {
       </header>
 
       {/* Main 3-Pane Workspace */}
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        {/* Left Rail (240px) */}
-        <aside className="flex w-full shrink-0 flex-col border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] lg:w-[240px] lg:border-r lg:border-b-0">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Mobile Drawer Backdrop */}
+        {sidebarOpen && (
+          <div
+            aria-hidden="true"
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[1px] lg:hidden"
+          />
+        )}
+
+        {/* Left Rail (non-overlapping 240px on lg+, collapsible drawer below lg) */}
+        <aside
+          className={`fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] transition-transform duration-150 lg:static lg:z-auto lg:w-60 lg:translate-x-0 ${
+            sidebarOpen ? "translate-x-0" : "-translate-x-full"
+          }`}
+        >
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3 lg:hidden">
+            <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+              Navigation
+            </span>
+            <button
+              type="button"
+              aria-label="Close navigation sidebar"
+              onClick={() => setSidebarOpen(false)}
+              className="rounded-[4px] border border-[var(--border-hairline)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
           <nav className="space-y-0.5 border-b border-[var(--border-hairline)] p-2">
             {(
               [
@@ -686,20 +723,23 @@ export default function ControlPlanePage() {
                 <button
                   key={nav.id}
                   type="button"
-                  onClick={() => setSection(nav.id)}
+                  onClick={() => {
+                    setSection(nav.id);
+                    setSidebarOpen(false);
+                  }}
                   className={`flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
                     active
                       ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <span className="flex items-center gap-2">
-                    <Icon className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    {nav.label}
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                    <span className="truncate">{nav.label}</span>
                   </span>
                   {"badge" in nav && (
                     <span
-                      className={`rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                      className={`shrink-0 rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
                         nav.id === "lock" && nav.badge > 0
                           ? "bg-[#EF4444]/15 text-[#EF4444]"
                           : nav.id === "staging" && nav.badge > 0
@@ -719,7 +759,7 @@ export default function ControlPlanePage() {
             Recent Runs
           </div>
 
-          <div className="max-h-48 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto pb-14 lg:max-h-none">
+          <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto pb-6">
             {visibleRuns.map((run) => {
               const active = run.id === activeRunId && section === "runs";
               return (
@@ -728,6 +768,7 @@ export default function ControlPlanePage() {
                   type="button"
                   onClick={() => {
                     setSection("runs");
+                    setSidebarOpen(false);
                     void selectRun(run.id);
                   }}
                   className={`flex w-full flex-col gap-1 border-l-2 px-3 py-2.5 text-left transition-colors ${
@@ -770,8 +811,10 @@ export default function ControlPlanePage() {
           </div>
         </aside>
 
+        {/* Right Workspace: Main Canvas + optional Forensic Inspector */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto xl:flex-row xl:overflow-hidden">
         {/* Center Canvas */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-canvas)]">
+        <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden bg-[var(--bg-canvas)] xl:overflow-y-auto">
           {bannerError && (
             <div className="flex items-center justify-between border-b border-[#EF4444]/35 bg-[#EF4444]/10 px-4 py-2 font-mono text-[12px] text-[#EF4444]">
               <span>{bannerError}</span>
@@ -914,12 +957,12 @@ export default function ControlPlanePage() {
                         )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={busyAction}
                         onClick={() => handleRejectStaged(tx.id)}
-                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#EF4444]/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[#EF4444] hover:bg-[#EF4444]/15 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[#EF4444]/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[#EF4444] hover:bg-[#EF4444]/15 disabled:opacity-50"
                       >
                         <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
                         Reject & Abort
@@ -928,7 +971,7 @@ export default function ControlPlanePage() {
                         type="button"
                         disabled={busyAction}
                         onClick={() => handleApproveStaged(tx.id)}
-                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#10B981]/45 bg-[#10B981]/15 px-2.5 py-1 text-[12px] font-medium text-[#10B981] hover:bg-[#10B981]/25 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[#10B981]/45 bg-[#10B981]/15 px-2.5 py-1 text-[12px] font-medium text-[#10B981] hover:bg-[#10B981]/25 disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                         Approve & Commit
@@ -959,13 +1002,13 @@ export default function ControlPlanePage() {
                     <table className="w-full border-collapse text-left">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                          <th className="px-3 py-2">Seq</th>
-                          <th className="px-3 py-2">Tool</th>
-                          <th className="px-3 py-2">Lane</th>
-                          <th className="px-3 py-2">Resource Key</th>
-                          <th className="px-3 py-2">Status</th>
-                          <th className="px-3 py-2 text-right">Latency</th>
-                          <th className="px-3 py-2 text-right">Delta</th>
+                          <th className="px-2 py-2">Seq</th>
+                          <th className="px-2 py-2">Tool</th>
+                          <th className="px-2 py-2">Lane</th>
+                          <th className="px-2 py-2">Resource</th>
+                          <th className="px-2 py-2">Status</th>
+                          <th className="px-2 py-2 text-right">Time</th>
+                          <th className="hidden px-2 py-2 text-right 2xl:table-cell">Delta</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-hairline)] text-[12px]">
@@ -993,25 +1036,28 @@ export default function ControlPlanePage() {
                                   : ""
                               }`}
                             >
-                              <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                              <td className="px-2 py-2.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                                 #{tx.seq_no}
                               </td>
-                              <td className="px-3 py-2.5 font-mono font-medium text-[var(--text-primary)]">
+                              <td className="px-2 py-2.5 font-mono font-medium text-[var(--text-primary)] whitespace-nowrap">
                                 {tx.tool_name}
                               </td>
-                              <td className="px-3 py-2.5">
+                              <td className="px-2 py-2.5 whitespace-nowrap">
                                 <LaneBadge lane={tx.lane} />
                               </td>
-                              <td className="max-w-[200px] truncate px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                              <td
+                                title={tx.resource_key ?? undefined}
+                                className="max-w-[140px] truncate px-2 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                              >
                                 {tx.resource_key ?? "—"}
                               </td>
-                              <td className="px-3 py-2.5">
+                              <td className="px-2 py-2.5 whitespace-nowrap">
                                 <StatusBadge status={tx.status} />
                               </td>
-                              <td className="px-3 py-2.5 text-right font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                              <td className="px-2 py-2.5 text-right font-mono text-[11px] text-[var(--text-secondary)] tabular-nums whitespace-nowrap">
                                 {tx.latency_ms} ms
                               </td>
-                              <td className="px-3 py-2.5 text-right font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                              <td className="hidden px-2 py-2.5 text-right font-mono text-[11px] text-[var(--text-secondary)] tabular-nums whitespace-nowrap 2xl:table-cell">
                                 {summarizeDiffDelta(tx)}
                               </td>
                             </motion.tr>
@@ -1033,18 +1079,21 @@ export default function ControlPlanePage() {
           )}
 
           {section === "staging" && (
-            <div className="p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
+            <div className="min-w-0 space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h1 className="text-[15px] font-semibold tracking-tight">
                     L2 Staging Queue
                   </h1>
                   <p className="text-[12px] text-[var(--text-secondary)]">
-                    Irreversible actions halted via MCP `input_required` pending
-                    human authorization.
+                    Irreversible actions halted via MCP{" "}
+                    <code className="rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                      input_required
+                    </code>{" "}
+                    pending human authorization.
                   </p>
                 </div>
-                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                   {stagedQueue.length} pending
                 </span>
               </div>
@@ -1055,14 +1104,14 @@ export default function ControlPlanePage() {
                   L2 refund.
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {stagedQueue.map((tx) => (
                     <div
                       key={tx.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-[#F59E0B]/35 bg-[var(--bg-surface)] p-4"
+                      className="flex min-w-0 flex-col gap-3 rounded-[6px] border border-[#F59E0B]/35 bg-[var(--bg-surface)] p-4 md:flex-row md:items-start md:justify-between"
                     >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <LaneBadge lane={tx.lane} />
                           <span className="font-mono text-[13px] font-medium">
                             {tx.tool_name}
@@ -1071,11 +1120,13 @@ export default function ControlPlanePage() {
                             {tx.run_id} · seq {tx.seq_no}
                           </span>
                         </div>
-                        <div className="font-mono text-[11px] text-[var(--text-secondary)]">
-                          {JSON.stringify(tx.request_json)}
+                        <div className="max-w-full select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 pb-2">
+                          <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                            <code>{JSON.stringify(tx.request_json, null, 2)}</code>
+                          </pre>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => {
@@ -1084,7 +1135,7 @@ export default function ControlPlanePage() {
                               setSelectedTxId(tx.id)
                             );
                           }}
-                          className="rounded-[4px] border border-[var(--border-hairline)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          className="whitespace-nowrap rounded-[4px] border border-[var(--border-hairline)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                         >
                           Inspect
                         </button>
@@ -1092,7 +1143,7 @@ export default function ControlPlanePage() {
                           type="button"
                           disabled={busyAction}
                           onClick={() => handleRejectStaged(tx.id)}
-                          className="rounded-[4px] border border-[#EF4444]/40 px-2.5 py-1 text-[12px] font-medium text-[#EF4444] hover:bg-[#EF4444]/15"
+                          className="whitespace-nowrap rounded-[4px] border border-[#EF4444]/40 px-2.5 py-1 text-[12px] font-medium text-[#EF4444] hover:bg-[#EF4444]/15"
                         >
                           Reject
                         </button>
@@ -1100,9 +1151,9 @@ export default function ControlPlanePage() {
                           type="button"
                           disabled={busyAction}
                           onClick={() => handleApproveStaged(tx.id)}
-                          className="rounded-[4px] border border-[#10B981]/45 bg-[#10B981]/15 px-2.5 py-1 text-[12px] font-medium text-[#10B981] hover:bg-[#10B981]/25"
+                          className="whitespace-nowrap rounded-[4px] border border-[#10B981]/45 bg-[#10B981]/15 px-2.5 py-1 text-[12px] font-medium text-[#10B981] hover:bg-[#10B981]/25"
                         >
-                          Approve & Commit
+                          Approve &amp; Commit
                         </button>
                       </div>
                     </div>
@@ -1124,17 +1175,17 @@ export default function ControlPlanePage() {
           )}
 
           {section === "policy" && (
-            <div className="p-5 space-y-4">
+            <div className="min-w-0 space-y-4 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
+                <div className="min-w-0">
                   <h1 className="text-[15px] font-semibold tracking-tight">
                     Active Policy Manifest (recourse.toml)
                   </h1>
-                  <p className="font-mono text-[11px] text-[var(--text-muted)]">
+                  <p className="break-all font-mono text-[11px] text-[var(--text-muted)]">
                     policy_hash: {policy.policy_hash}
                   </p>
                 </div>
-                <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
                   <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
                     max_writes: {policy.blast_radius.max_writes_per_run}
                   </span>
@@ -1147,7 +1198,7 @@ export default function ControlPlanePage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
                 {[
                   {
                     label: "Host / Origin CSRF Guard",
@@ -1207,20 +1258,20 @@ export default function ControlPlanePage() {
           )}
 
           {section === "ledger" && runDetail && (
-            <div className="p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
+            <div className="min-w-0 space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h1 className="text-[15px] font-semibold tracking-tight">
                     Cryptographic Receipt Ledger ({runDetail.run.id})
                   </h1>
                   <p className="text-[12px] text-[var(--text-secondary)]">
-                    SHA-256 hash-chained & Ed25519 signed execution log.
+                    SHA-256 hash-chained &amp; Ed25519 signed execution log.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleVerifyChain}
-                  className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
                 >
                   <ShieldCheck className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
                   Verify Chain
@@ -1269,21 +1320,24 @@ export default function ControlPlanePage() {
                 </table>
               </div>
 
-              <div className="flex items-center gap-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
-                <Terminal className="h-3.5 w-3.5" strokeWidth={1.5} />
-                <span>CLI verification: recourse verify {runDetail.run.id}</span>
+              <div className="flex min-w-0 items-center gap-2 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                <span className="break-all">CLI verification: recourse verify {runDetail.run.id}</span>
               </div>
             </div>
           )}
         </main>
 
-        {/* Right Forensic Inspector (440px) */}
-        <ForensicInspector
-          tx={selectedTx}
-          receipt={selectedReceipt}
-          allTransactions={runDetail?.transactions ?? []}
-          allReceipts={runDetail?.receipts ?? []}
-        />
+        {/* Right Forensic Inspector (only on Runs tab; side-by-side at xl+, stacked cleanly below on smaller widths) */}
+        {section === "runs" && (
+          <ForensicInspector
+            tx={selectedTx}
+            receipt={selectedReceipt}
+            allTransactions={runDetail?.transactions ?? []}
+            allReceipts={runDetail?.receipts ?? []}
+          />
+        )}
+        </div>
       </div>
 
       <RollbackModal
