@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { GeistSans } from "geist/font/sans";
 import { GeistMono } from "geist/font/mono";
 import "./globals.css";
+import { Analytics } from "@vercel/analytics/next";
 
 export const metadata: Metadata = {
   title: "Recourse — ACID Transactions for Autonomous Agents",
@@ -22,6 +23,7 @@ export default function RootLayout({
     >
       <body className="min-h-screen antialiased selection:bg-zinc-700/40">
         {children}
+        <Analytics />
       </body>
     </html>
   );
