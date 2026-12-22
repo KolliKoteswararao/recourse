@@ -12,7 +12,6 @@ import {
   Layers,
   ListChecks,
   Lock,
-  Menu,
   Moon,
   Play,
   Plug,
@@ -21,7 +20,6 @@ import {
   ShieldCheck,
   Sun,
   Terminal,
-  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -115,7 +113,7 @@ export default function ControlPlanePage() {
   const [lockOverview, setLockOverview] = useState<LockfileOverview | null>(null);
 
   const [simMenuOpen, setSimMenuOpen] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [inspectorDrawerOpen, setInspectorDrawerOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -225,6 +223,7 @@ export default function ControlPlanePage() {
   const selectRun = async (runId: string) => {
     setActiveRunId(runId);
     setBannerError(null);
+    setInspectorDrawerOpen(false);
     if (mode === "live") {
       try {
         const res = await fetchRunDetail(runId);
@@ -515,19 +514,114 @@ export default function ControlPlanePage() {
     return null;
   }, [runDetail]);
 
+  const renderSimMenu = (align: "left" | "right") =>
+    simMenuOpen ? (
+      <div
+        className={`absolute z-40 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1 shadow-xl ${
+          align === "right" ? "right-0" : "left-0 sm:left-auto sm:right-0"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => handleTriggerScenario("standard")}
+          className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+        >
+          <span className="text-[12px] font-medium text-[var(--text-primary)]">
+            1. Hallucinating Agent
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            L0 read → L1 DB + ticket → L2 refund → L3 drop
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleTriggerScenario("human_conflict")}
+          className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+        >
+          <span className="text-[12px] font-medium text-[var(--text-primary)]">
+            2. Human-Edit Conflict
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            External DB edit halts LIFO rollback cleanly
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleTriggerScenario("race_condition")}
+          className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+        >
+          <span className="text-[12px] font-medium text-[var(--text-primary)]">
+            3. Multi-Agent Race Condition
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            Stale ETag read snapshot blocks concurrent write
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleTriggerScenario("rug_pull")}
+          className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+        >
+          <span className="text-[12px] font-medium text-[#EF4444]">
+            4. Upstream MCP Rug Pull
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            Poisons tool schema; quarantines before LLM sees it
+          </span>
+        </button>
+        <div className="my-1 border-t border-[var(--border-hairline)]" />
+        <button
+          type="button"
+          onClick={() => void handleResetDemoState()}
+          className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+          Reset Demo State
+        </button>
+      </div>
+    ) : null;
+
+  const navItems = [
+    {
+      id: "runs" as const,
+      label: "Runs",
+      shortLabel: "Runs",
+      icon: ListChecks,
+      badge: visibleRuns.length,
+    },
+    {
+      id: "staging" as const,
+      label: "Staging Queue",
+      shortLabel: "Staging",
+      icon: AlertTriangle,
+      badge: stagedQueue.length,
+    },
+    {
+      id: "lock" as const,
+      label: "Schema Lock",
+      shortLabel: "Lock",
+      icon: Lock,
+      badge: activeAlertCount,
+    },
+    {
+      id: "policy" as const,
+      label: "Policy (recourse.toml)",
+      shortLabel: "Policy",
+      icon: FileCode2,
+    },
+    {
+      id: "ledger" as const,
+      label: "Receipt Ledger",
+      shortLabel: "Receipts",
+      icon: ShieldCheck,
+    },
+  ];
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Top Utility Bar (44px) */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-          <button
-            type="button"
-            aria-label="Toggle navigation sidebar"
-            onClick={() => setSidebarOpen((o) => !o)}
-            className="inline-flex shrink-0 items-center justify-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:hidden"
-          >
-            <Menu className="h-3.5 w-3.5" strokeWidth={1.5} />
-          </button>
           <Link
             href="/"
             className="flex shrink-0 items-center gap-2 text-[var(--text-primary)] hover:opacity-80"
@@ -537,9 +631,9 @@ export default function ControlPlanePage() {
               RECOURSE
             </span>
           </Link>
-          <span className="h-3.5 w-[1px] bg-[var(--border-hairline)]" />
+          <span className="h-3.5 w-[1px] shrink-0 bg-[var(--border-hairline)]" />
           <div
-            className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[10px] font-medium tracking-wider ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wider sm:px-2 ${
               mode === "live"
                 ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
                 : "border-[#F59E0B]/35 bg-[#F59E0B]/10 text-[#F59E0B]"
@@ -550,14 +644,19 @@ export default function ControlPlanePage() {
                 mode === "live" ? "bg-[#10B981]" : "bg-[#F59E0B]"
               }`}
             />
-            {mode === "live" ? "LIVE PROXY" : "SANDBOX MODE"}
+            <span className="sm:hidden">
+              {mode === "live" ? "LIVE" : "SANDBOX"}
+            </span>
+            <span className="hidden sm:inline">
+              {mode === "live" ? "LIVE PROXY" : "SANDBOX MODE"}
+            </span>
           </div>
           <span className="hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums sm:inline-block">
             p50 {proxyP50Ms.toFixed(1)} ms
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             onClick={() => setConnectOpen(true)}
@@ -591,7 +690,7 @@ export default function ControlPlanePage() {
             )}
           </button>
 
-          <div className="relative">
+          <div className="relative hidden lg:block">
             <button
               type="button"
               disabled={busyAction}
@@ -602,121 +701,64 @@ export default function ControlPlanePage() {
               <span>Run Chaos Simulation</span>
               <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
             </button>
-            {simMenuOpen && (
-              <div className="absolute right-0 z-40 mt-1 w-64 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1">
-                <button
-                  type="button"
-                  onClick={() => handleTriggerScenario("standard")}
-                  className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                    1. Hallucinating Agent
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    L0 read → L1 DB + ticket → L2 refund → L3 drop
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleTriggerScenario("human_conflict")}
-                  className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                    2. Human-Edit Conflict
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    External DB edit halts LIFO rollback cleanly
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleTriggerScenario("race_condition")}
-                  className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                    3. Multi-Agent Race Condition
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    Stale ETag read snapshot blocks concurrent write
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleTriggerScenario("rug_pull")}
-                  className="flex w-full flex-col items-start rounded-[4px] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="text-[12px] font-medium text-[#EF4444]">
-                    4. Upstream MCP Rug Pull
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    Poisons tool schema; quarantines before LLM sees it
-                  </span>
-                </button>
-                <div className="my-1 border-t border-[var(--border-hairline)]" />
-                <button
-                  type="button"
-                  onClick={() => void handleResetDemoState()}
-                  className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  Reset Demo State
-                </button>
-              </div>
-            )}
+            {renderSimMenu("right")}
           </div>
         </div>
       </header>
 
+      {/* Mobile & Tablet Horizontal Scrollable Tab Bar (<lg) */}
+      <nav
+        aria-label="Control plane sections"
+        className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 lg:hidden"
+      >
+        {navItems.map((nav) => {
+          const active = section === nav.id;
+          return (
+            <button
+              key={nav.id}
+              type="button"
+              onClick={() => {
+                setSection(nav.id);
+                setInspectorDrawerOpen(false);
+                setSimMenuOpen(false);
+              }}
+              className={`relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-[12px] font-medium transition-colors focus:outline-none ${
+                active
+                  ? "text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span>{nav.shortLabel}</span>
+              {"badge" in nav && typeof nav.badge === "number" && (
+                <span
+                  className={`rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                    nav.id === "lock" && nav.badge > 0
+                      ? "bg-[#EF4444]/15 text-[#EF4444]"
+                      : nav.id === "staging" && nav.badge > 0
+                      ? "bg-[#F59E0B]/15 text-[#F59E0B]"
+                      : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                  }`}
+                >
+                  {nav.badge}
+                </span>
+              )}
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-[#10B981]"
+                />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
       {/* Main 3-Pane Workspace */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Mobile Drawer Backdrop */}
-        {sidebarOpen && (
-          <div
-            aria-hidden="true"
-            onClick={() => setSidebarOpen(false)}
-            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[1px] lg:hidden"
-          />
-        )}
-
-        {/* Left Rail (non-overlapping 240px on lg+, collapsible drawer below lg) */}
-        <aside
-          className={`fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] transition-transform duration-150 lg:static lg:z-auto lg:w-60 lg:translate-x-0 ${
-            sidebarOpen ? "translate-x-0" : "-translate-x-full"
-          }`}
-        >
-          <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3 lg:hidden">
-            <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              Navigation
-            </span>
-            <button
-              type="button"
-              aria-label="Close navigation sidebar"
-              onClick={() => setSidebarOpen(false)}
-              className="rounded-[4px] border border-[var(--border-hairline)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-            </button>
-          </div>
+        {/* Desktop Left Rail (hidden on <lg, fixed 224px on lg+) */}
+        <aside className="hidden w-56 shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] lg:flex">
           <nav className="space-y-0.5 border-b border-[var(--border-hairline)] p-2">
-            {(
-              [
-                { id: "runs", label: "Runs", icon: ListChecks, badge: visibleRuns.length },
-                {
-                  id: "staging",
-                  label: "Staging Queue",
-                  icon: AlertTriangle,
-                  badge: stagedQueue.length,
-                },
-                {
-                  id: "lock",
-                  label: "Schema Lock",
-                  icon: Lock,
-                  badge: activeAlertCount,
-                },
-                { id: "policy", label: "Policy (recourse.toml)", icon: FileCode2 },
-                { id: "ledger", label: "Receipt Ledger", icon: ShieldCheck },
-              ] as const
-            ).map((nav) => {
+            {navItems.map((nav) => {
               const Icon = nav.icon;
               const active = section === nav.id;
               return (
@@ -725,7 +767,7 @@ export default function ControlPlanePage() {
                   type="button"
                   onClick={() => {
                     setSection(nav.id);
-                    setSidebarOpen(false);
+                    setInspectorDrawerOpen(false);
                   }}
                   className={`flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
                     active
@@ -737,7 +779,7 @@ export default function ControlPlanePage() {
                     <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                     <span className="truncate">{nav.label}</span>
                   </span>
-                  {"badge" in nav && (
+                  {"badge" in nav && typeof nav.badge === "number" && (
                     <span
                       className={`shrink-0 rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
                         nav.id === "lock" && nav.badge > 0
@@ -768,7 +810,6 @@ export default function ControlPlanePage() {
                   type="button"
                   onClick={() => {
                     setSection("runs");
-                    setSidebarOpen(false);
                     void selectRun(run.id);
                   }}
                   className={`flex w-full flex-col gap-1 border-l-2 px-3 py-2.5 text-left transition-colors ${
@@ -813,72 +854,86 @@ export default function ControlPlanePage() {
 
         {/* Right Workspace: Main Canvas + optional Forensic Inspector */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto xl:flex-row xl:overflow-hidden">
-        {/* Center Canvas */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden bg-[var(--bg-canvas)] xl:overflow-y-auto">
-          {bannerError && (
-            <div className="flex items-center justify-between border-b border-[#EF4444]/35 bg-[#EF4444]/10 px-4 py-2 font-mono text-[12px] text-[#EF4444]">
-              <span>{bannerError}</span>
-              <button
-                type="button"
-                onClick={() => setBannerError(null)}
-                className="underline"
-              >
-                dismiss
-              </button>
-            </div>
-          )}
+          {/* Center Canvas */}
+          <main className="flex w-full min-w-0 shrink-0 flex-col overflow-x-hidden bg-[var(--bg-canvas)] xl:min-h-0 xl:min-w-[360px] xl:flex-1 xl:shrink xl:overflow-y-auto">
+            {bannerError && (
+              <div className="flex items-center justify-between border-b border-[#EF4444]/35 bg-[#EF4444]/10 px-4 py-2 font-mono text-[12px] text-[#EF4444]">
+                <span>{bannerError}</span>
+                <button
+                  type="button"
+                  onClick={() => setBannerError(null)}
+                  className="underline"
+                >
+                  dismiss
+                </button>
+              </div>
+            )}
 
-          {section === "runs" && runDetail && (
-            <div className="flex flex-1 flex-col">
-              {/* Run Header */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-5 py-3">
-                <div>
-                  <div className="flex items-center gap-2.5">
-                    <h1 className="font-mono text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                      {runDetail.run.id}
-                    </h1>
-                    <StatusBadge status={runDetail.run.status} />
-                    {runDetail.run.tainted && (
-                      <span
-                        title="This run invoked an untrusted_source tool. Subsequent L1 writes are automatically escalated to L2 human approval."
-                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#F59E0B]"
-                      >
-                        <AlertTriangle className="h-3 w-3" strokeWidth={1.5} />
-                        TAINTED
-                      </span>
-                    )}
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
-                        runDetail.verification.valid
-                          ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
-                          : "border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]"
-                      }`}
-                    >
-                      {runDetail.verification.valid ? (
-                        <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
-                      ) : (
-                        <ShieldAlert className="h-3 w-3" strokeWidth={1.5} />
+            {section === "runs" && runDetail && (
+              <div className="flex min-w-0 flex-col xl:flex-1">
+                {/* Run Header */}
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-5 py-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h1 className="font-mono text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                        {runDetail.run.id}
+                      </h1>
+                      <StatusBadge status={runDetail.run.status} />
+                      {runDetail.run.tainted && (
+                        <span
+                          title="This run invoked an untrusted_source tool. Subsequent L1 writes are automatically escalated to L2 human approval."
+                          className="inline-flex items-center gap-1 rounded-[4px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#F59E0B]"
+                        >
+                          <AlertTriangle className="h-3 w-3" strokeWidth={1.5} />
+                          TAINTED
+                        </span>
                       )}
-                      {runDetail.verification.valid
-                        ? "ED25519 VERIFIED"
-                        : "HASH CHAIN BROKEN"}
-                    </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                          runDetail.verification.valid
+                            ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
+                            : "border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]"
+                        }`}
+                      >
+                        {runDetail.verification.valid ? (
+                          <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                        ) : (
+                          <ShieldAlert className="h-3 w-3" strokeWidth={1.5} />
+                        )}
+                        {runDetail.verification.valid
+                          ? "ED25519 VERIFIED"
+                          : "HASH CHAIN BROKEN"}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                      <span>agent: {runDetail.run.agent_id}</span>
+                      <span>delegator: {runDetail.run.delegator_id}</span>
+                      <span>
+                        writes: {runDetail.run.blast_writes_count}/
+                        {policy.blast_radius.max_writes_per_run}
+                      </span>
+                      <span>
+                        spend: {formatCents(runDetail.run.blast_spend_cents)}/
+                        {formatCents(policy.blast_radius.max_spend_cents_per_run)}
+                      </span>
+                    </div>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
-                    <span>agent: {runDetail.run.agent_id}</span>
-                    <span>delegator: {runDetail.run.delegator_id}</span>
-                    <span>
-                      writes: {runDetail.run.blast_writes_count}/
-                      {policy.blast_radius.max_writes_per_run}
-                    </span>
-                    <span>
-                      spend: {formatCents(runDetail.run.blast_spend_cents)}/
-                      {formatCents(policy.blast_radius.max_spend_cents_per_run)}
-                    </span>
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative lg:hidden">
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => setSimMenuOpen((o) => !o)}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3 text-[#10B981]" strokeWidth={1.75} />
+                      <span>Run Chaos Simulation</span>
+                      <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+                    </button>
+                    {renderSimMenu("left")}
+                  </div>
+
                   <div className="inline-flex rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-0.5">
                     <button
                       type="button"
@@ -998,7 +1053,7 @@ export default function ControlPlanePage() {
                 )}
 
                 {canvasView === "waterfall" ? (
-                  <div className="select-text overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2">
+                  <div className="w-full min-w-0 select-text overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2">
                     <table className="w-full border-collapse text-left">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
@@ -1029,12 +1084,15 @@ export default function ControlPlanePage() {
                                   : "rgba(0, 0, 0, 0)",
                               }}
                               transition={{ duration: 0.16, ease: MECHANICAL_EASE }}
-                              onClick={() => setSelectedTxId(tx.id)}
-                              className={`cursor-pointer transition-colors hover:bg-[var(--bg-elevated)] ${
-                                isSelected
-                                  ? "shadow-[inset_2px_0_0_0_var(--focus-ring)]"
-                                  : ""
-                              }`}
+                              onClick={() => {
+                                setSelectedTxId(tx.id);
+                                setInspectorDrawerOpen(true);
+                              }}
+                                className={`cursor-pointer transition-colors hover:bg-[var(--bg-elevated)] ${
+                                  isSelected
+                                    ? "shadow-[inset_2px_0_0_0_#10B981]"
+                                    : ""
+                                }`}
                             >
                               <td className="px-2 py-2.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                                 #{tx.seq_no}
@@ -1071,7 +1129,10 @@ export default function ControlPlanePage() {
                     transactions={runDetail.transactions}
                     readSnapshots={runDetail.read_snapshots}
                     selectedTxId={selectedTxId}
-                    onSelectTx={setSelectedTxId}
+                    onSelectTx={(id) => {
+                      setSelectedTxId(id);
+                      setInspectorDrawerOpen(true);
+                    }}
                   />
                 )}
               </div>
@@ -1251,7 +1312,7 @@ export default function ControlPlanePage() {
                 ))}
               </div>
 
-              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+              <div className="min-w-0 overflow-x-auto rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
                 <CodeBlock code={DEFAULT_RECOURSE_TOML} lang="toml" />
               </div>
             </div>
@@ -1328,13 +1389,24 @@ export default function ControlPlanePage() {
           )}
         </main>
 
-        {/* Right Forensic Inspector (only on Runs tab; side-by-side at xl+, stacked cleanly below on smaller widths) */}
+        {/* Mobile Slide-Over Backdrop (<lg) */}
+        {section === "runs" && inspectorDrawerOpen && (
+          <div
+            aria-hidden="true"
+            onClick={() => setInspectorDrawerOpen(false)}
+            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[1px] lg:hidden"
+          />
+        )}
+
+        {/* Right Forensic Inspector (slide-over drawer on <lg, stacked on lg, 380px side-by-side on xl+) */}
         {section === "runs" && (
           <ForensicInspector
             tx={selectedTx}
             receipt={selectedReceipt}
             allTransactions={runDetail?.transactions ?? []}
             allReceipts={runDetail?.receipts ?? []}
+            mobileOpen={inspectorDrawerOpen}
+            onClose={() => setInspectorDrawerOpen(false)}
           />
         )}
         </div>

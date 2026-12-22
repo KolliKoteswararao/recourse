@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, Check, Copy, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ArrowDown, Check, Copy, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
 import {
   GENESIS_HASH,
   computeReceiptChainHash,
@@ -13,7 +13,7 @@ import { DraggableScrollArea } from "./DraggableScrollArea";
 
 export function ArchitectureDiagram() {
   return (
-    <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+    <div className="bg-transparent md:rounded-[6px] md:border md:border-[var(--border-hairline)] md:bg-[var(--bg-surface)] md:p-5">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
           Two-Stage Trust Boundary (MCP 2026-07-28 / 2025-11-25)
@@ -23,9 +23,101 @@ export function ArchitectureDiagram() {
         </span>
       </div>
 
+      {/* Vertical Mobile Flow (<md) */}
+      <div className="flex flex-col items-stretch gap-1.5 font-mono md:hidden">
+        <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-center">
+          <div className="text-[9.5px] uppercase tracking-wider text-[var(--text-muted)]">
+            Reasoning Client
+          </div>
+          <div className="mt-0.5 text-[13px] font-semibold text-[var(--text-primary)]">
+            AI Agent
+          </div>
+          <div className="text-[10.5px] text-[var(--text-secondary)]">
+            Claude · Cursor · LangGraph
+          </div>
+        </div>
+
+        <div className="flex items-center justify-center gap-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+          <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+          <span>MCP</span>
+        </div>
+
+        <div className="space-y-2 rounded-[6px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3">
+          <div className="text-center text-[10px] font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+            Recourse Proxy · recourse.toml + recourse.lock
+          </div>
+
+          <div className="rounded-[4px] border border-[#10B981]/35 bg-[var(--bg-surface)] p-2.5">
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="font-semibold text-[#10B981]">
+                STAGE 1 · Discovery Gate
+              </span>
+              <span className="text-[var(--text-muted)]">tools/list</span>
+            </div>
+            <div className="mt-1.5 grid grid-cols-2 gap-1.5 text-[10px]">
+              <div className="rounded-[3px] bg-[var(--bg-canvas)] px-2 py-1.5 text-[#10B981]">
+                recourse.lock Pinning
+              </div>
+              <div className="rounded-[3px] bg-[var(--bg-canvas)] px-2 py-1.5 text-[#EF4444]">
+                L3 Tool Stripping
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-center gap-1.5 text-[9.5px] text-[var(--text-muted)]">
+            <ArrowDown className="h-3 w-3" strokeWidth={1.75} />
+            <span>PINNED</span>
+          </div>
+
+          <div className="rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5">
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="font-semibold text-[#F59E0B]">
+                STAGE 2 · Execution Gate
+              </span>
+              <span className="text-[var(--text-muted)]">tools/call</span>
+            </div>
+            <div className="mt-1.5 grid grid-cols-3 gap-1.5 text-center text-[10px]">
+              <div className="rounded-[3px] bg-[var(--bg-canvas)] px-1.5 py-1.5 text-[var(--text-primary)]">
+                SQLite WAL
+              </div>
+              <div className="rounded-[3px] bg-[var(--bg-canvas)] px-1.5 py-1.5 text-[#10B981]">
+                ETag Undo
+              </div>
+              <div className="rounded-[3px] bg-[var(--bg-canvas)] px-1.5 py-1.5 text-[#F59E0B]">
+                Ed25519
+              </div>
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[9.5px]">
+              <span className="text-[#71717A]">L0 Read</span>
+              <span className="text-[#10B981]">L1 Write</span>
+              <span className="text-[#F59E0B]">L2 Stage</span>
+              <span className="text-[#EF4444]">L3 Block</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-center gap-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+          <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+          <span>SAFE</span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
+          <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-2 text-[var(--text-primary)]">
+            Postgres
+          </div>
+          <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-2 text-[var(--text-primary)]">
+            MCP / CRM
+          </div>
+          <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-2 text-[var(--text-primary)]">
+            Stripe
+          </div>
+        </div>
+      </div>
+
+      {/* Horizontal Desktop SVG Diagram (md+) */}
       <DraggableScrollArea
         ariaLabel="Scrollable two-stage trust boundary diagram"
-        className="overflow-x-auto pb-2 md:cursor-default md:overflow-x-visible md:pb-0"
+        className="hidden overflow-x-auto pb-2 md:block md:cursor-default md:overflow-x-visible md:pb-0"
       >
         <svg
           viewBox="0 0 1120 206"
@@ -680,33 +772,33 @@ export function TamperTest() {
   };
 
   return (
-    <div className="overflow-hidden rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2.5">
-        <div>
-          <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--text-primary)]">
+    <div className="overflow-hidden bg-transparent md:rounded-[6px] md:border md:border-[var(--border-hairline)] md:bg-[var(--bg-surface)]">
+      <div className="flex flex-col gap-2.5 border-b border-[var(--border-hairline)] px-0 pb-3 md:flex-row md:flex-wrap md:items-center md:justify-between md:bg-[var(--bg-elevated)] md:px-4 md:py-2.5">
+        <div className="min-w-0">
+          <div className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--text-primary)]">
             Interactive Cryptographic Tamper Test
-          </span>
-          <span className="ml-2 font-mono text-[11px] text-[var(--text-muted)]">
-            Edit 1 character below to break the Ed25519 + SHA-256 chain
-          </span>
+          </div>
+          <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+            Edit 1 character to break the Ed25519 + SHA-256 chain
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {report && (
             <span
-              className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[11px] font-medium ${
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border px-2 py-1 font-mono text-[10.5px] font-medium ${
                 report.valid
                   ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
                   : "border-[#EF4444]/40 bg-[#EF4444]/12 text-[#EF4444]"
               }`}
             >
               {report.valid ? (
-                <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
               ) : (
-                <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
               )}
               {report.valid
-                ? `VERIFIED (${report.checked_count}/2 RECEIPTS)`
+                ? `VERIFIED (${report.checked_count}/2)`
                 : "HASH CHAIN BROKEN"}
             </span>
           )}
@@ -718,7 +810,7 @@ export function TamperTest() {
                 : editableText.replace(/\d+(?=\s*\n|\s*\})/, "99999");
               void handleEdit(tampered);
             }}
-            className="inline-flex items-center gap-1 rounded-[4px] border border-[#EF4444]/45 bg-[#EF4444]/10 px-2 py-1 font-mono text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444]/20"
+            className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-[#EF4444]/45 bg-[#EF4444]/10 px-2.5 py-1 font-mono text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444]/20"
           >
             <AlertTriangle className="h-3 w-3" strokeWidth={1.5} />
             Tamper 1 Byte
@@ -726,7 +818,7 @@ export function TamperTest() {
           <button
             type="button"
             onClick={() => void initSample()}
-            className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
             Reset
@@ -735,7 +827,7 @@ export function TamperTest() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12">
-        <div className="border-b border-[var(--border-hairline)] p-4 lg:col-span-6 lg:border-r lg:border-b-0">
+        <div className="border-b border-[var(--border-hairline)] px-0 py-3 md:p-4 lg:col-span-6 lg:border-r lg:border-b-0">
           <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
             Transaction #1 Request JSON (Editable)
           </div>
@@ -743,18 +835,18 @@ export function TamperTest() {
             value={editableText}
             onChange={(e) => void handleEdit(e.target.value)}
             spellCheck={false}
-            rows={9}
-            className="w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] focus:border-[var(--focus-ring)] focus:outline-none"
+            rows={8}
+            className="w-full min-w-0 max-w-full overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] focus:border-[var(--focus-ring)] focus:outline-none"
           />
         </div>
 
-        <div className="flex flex-col justify-between bg-[var(--bg-canvas)] p-4 lg:col-span-6">
-          <div className="space-y-2.5 font-mono text-[11px]">
+        <div className="flex min-w-0 flex-col justify-between px-0 py-3 md:bg-[var(--bg-canvas)] md:p-4 lg:col-span-6">
+          <div className="min-w-0 space-y-2.5 font-mono text-[11px]">
             <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
               Live Browser WebCrypto Verification Report
             </div>
             <div
-              className={`rounded-[4px] border p-3 ${
+              className={`min-w-0 break-words rounded-[4px] border p-3 ${
                 report?.valid
                   ? "border-[#10B981]/30 bg-[#10B981]/8 text-[#10B981]"
                   : "border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]"
@@ -765,7 +857,7 @@ export function TamperTest() {
                 : report?.failure_reason ?? "Verifying…"}
             </div>
             {receipts[0] && (
-              <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-[10.5px] text-[var(--text-secondary)]">
+              <div className="min-w-0 space-y-2 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-[10.5px] text-[var(--text-secondary)]">
                 <HashCopyRow
                   label="receipt_1.payload_hash"
                   value={receipts[0].payload_hash}

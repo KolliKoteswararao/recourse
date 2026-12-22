@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Check, Copy, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
+import { Check, Copy, ShieldAlert, ShieldCheck, Terminal, X } from "lucide-react";
 import {
   buildSigningMessage,
   verifyReceiptChainInBrowser,
@@ -18,6 +18,8 @@ interface ForensicInspectorProps {
   receipt: Receipt | null;
   allTransactions: TransactionRecord[];
   allReceipts: Receipt[];
+  mobileOpen?: boolean;
+  onClose?: () => void;
 }
 
 interface DiffLine {
@@ -62,7 +64,7 @@ function CopyButton({ value, label }: { value: string; label?: string }) {
     <button
       type="button"
       onClick={handleCopy}
-      className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
     >
       {copied ? (
         <Check className="h-3 w-3 text-[#10B981]" strokeWidth={1.5} />
@@ -79,6 +81,8 @@ export function ForensicInspector({
   receipt,
   allTransactions,
   allReceipts,
+  mobileOpen = false,
+  onClose,
 }: ForensicInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>("diff");
   const [browserVerify, setBrowserVerify] =
@@ -118,13 +122,29 @@ export function ForensicInspector({
     }
   };
 
+  const drawerVisibilityCls = mobileOpen
+    ? "fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-[440px] border-l shadow-2xl lg:static lg:z-auto lg:h-auto lg:w-full lg:max-w-full lg:border-t lg:border-l-0 lg:shadow-none xl:h-full xl:w-[380px] xl:border-t-0 xl:border-l"
+    : "hidden lg:static lg:z-auto lg:flex lg:h-auto lg:w-full lg:max-w-full lg:border-t lg:border-l-0 xl:h-full xl:w-[380px] xl:border-t-0 xl:border-l";
+
   if (!tx) {
     return (
-      <aside className="flex w-full min-w-0 shrink-0 flex-col overflow-x-hidden border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:h-full xl:w-[380px] xl:border-t-0 xl:border-l 2xl:w-[440px]">
-        <div className="flex h-11 items-center border-b border-[var(--border-hairline)] px-4">
+      <aside
+        className={`${drawerVisibilityCls} min-w-0 max-w-full shrink-0 flex-col overflow-x-hidden border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:overflow-y-auto`}
+      >
+        <div className="flex h-11 items-center justify-between border-b border-[var(--border-hairline)] px-4">
           <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
             Forensic Inspector
           </span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:hidden"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Close
+            </button>
+          )}
         </div>
         <div className="flex flex-1 items-center justify-center p-6 text-center font-mono text-[12px] text-[var(--text-muted)]">
           Select a transaction row or DAG node to inspect state diffs, Ed25519
@@ -137,29 +157,50 @@ export function ForensicInspector({
   const signingMsg = receipt ? buildSigningMessage(receipt) : null;
 
   return (
-    <aside className="flex w-full min-w-0 shrink-0 flex-col overflow-x-hidden border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:h-full xl:w-[380px] xl:border-t-0 xl:border-l 2xl:w-[440px]">
+    <aside
+      className={`${drawerVisibilityCls} min-w-0 max-w-full shrink-0 flex-col overflow-x-hidden border-[var(--border-hairline)] bg-[var(--bg-surface)] xl:overflow-y-hidden`}
+    >
+      {/* Mobile Slide-Over Drawer Close Bar (<lg) */}
+      {onClose && (
+        <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 lg:hidden">
+          <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--text-secondary)]">
+            Forensic Inspector
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            Close
+          </button>
+        </div>
+      )}
+
       {/* Inspector Header */}
-      <div className="border-b border-[var(--border-hairline)] px-4 py-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+      <div className="w-full min-w-0 border-b border-[var(--border-hairline)] px-4 py-3">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
               seq {tx.seq_no}
             </span>
             <LaneBadge lane={tx.lane} />
-            <span className="font-mono text-[13px] font-medium text-[var(--text-primary)]">
+            <span className="min-w-0 truncate font-mono text-[13px] font-medium text-[var(--text-primary)]">
               {tx.tool_name}
             </span>
           </div>
-          <StatusBadge status={tx.status} />
+          <div className="shrink-0">
+            <StatusBadge status={tx.status} />
+          </div>
         </div>
-        <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] text-[var(--text-muted)]">
-          <span className="truncate">{tx.id}</span>
-          <span className="tabular-nums">{tx.latency_ms} ms</span>
+        <div className="mt-1.5 flex min-w-0 items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+          <span className="min-w-0 truncate">{tx.id}</span>
+          <span className="shrink-0 tabular-nums">{tx.latency_ms} ms</span>
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2">
+      <div className="flex w-full min-w-0 items-center gap-0.5 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2">
         {(
           [
             { id: "diff", label: "Diff" },
@@ -171,25 +212,31 @@ export function ForensicInspector({
             key={item.id}
             type="button"
             onClick={() => setTab(item.id)}
-            className={`relative border-b-2 px-3.5 py-2.5 text-[12px] font-medium transition-colors ${
+            className={`relative px-3.5 py-2.5 text-[12px] font-medium transition-colors focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#10B981]/50 ${
               tab === item.id
-                ? "border-[var(--focus-ring)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
             }`}
           >
             {item.label}
+            {tab === item.id && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-[#10B981]"
+              />
+            )}
           </button>
         ))}
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 select-text overflow-y-auto p-4 pb-6">
+      <div className="min-h-0 w-full min-w-0 max-w-full flex-1 select-text overflow-x-hidden overflow-y-auto p-4 pb-6">
         {tab === "diff" && (
-          <div className="space-y-4">
+          <div className="w-full min-w-0 space-y-4">
             {tx.status === "CONFLICT" && (
-              <div className="rounded-[4px] border border-[#EF4444]/40 bg-[#EF4444]/10 p-3">
+              <div className="w-full min-w-0 rounded-[4px] border border-[#EF4444]/40 bg-[#EF4444]/10 p-3">
                 <div className="flex items-center gap-1.5 font-mono text-[11px] font-medium text-[#EF4444]">
-                  <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                   EXTERNAL ETAG CONFLICT DETECTED
                 </div>
                 <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
@@ -199,25 +246,25 @@ export function ForensicInspector({
               </div>
             )}
 
-            <div>
-              <div className="mb-1.5 flex items-center justify-between gap-2">
+            <div className="w-full min-w-0">
+              <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
                   {tx.lane === "L0"
                     ? "Captured Read Snapshot (ETag)"
                     : "State Delta (Before / After)"}
                 </span>
                 {tx.resource_key && (
-                  <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                  <span className="min-w-0 truncate font-mono text-[11px] text-[var(--text-secondary)]">
                     {tx.resource_key}
                   </span>
                 )}
               </div>
 
               {tx.lane === "L0" ? (
-                <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="w-full min-w-0 space-y-2 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
                   {tx.resource_etag && (
-                    <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2 font-mono text-[10.5px]">
-                      <span className="truncate text-[var(--text-secondary)]">
+                    <div className="flex min-w-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2 font-mono text-[10.5px]">
+                      <span className="min-w-0 truncate text-[var(--text-secondary)]">
                         <span className="text-[var(--text-muted)]">etag: </span>
                         {tx.resource_etag}
                       </span>
@@ -237,11 +284,11 @@ export function ForensicInspector({
                   />
                 </div>
               ) : (
-                <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pb-2 font-mono text-[12px]">
+                <div className="w-full min-w-0 select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pb-2 font-mono text-[12px]">
                   {diffLines.map((line, idx) => (
                     <div
                       key={idx}
-                      className={`flex items-start px-2 py-0.5 tabular-nums ${
+                      className={`flex min-w-0 items-start px-2 py-0.5 tabular-nums ${
                         line.kind === "removed"
                           ? "bg-[#EF4444]/12 text-[#EF4444]"
                           : line.kind === "added"
@@ -259,7 +306,7 @@ export function ForensicInspector({
                           ? "+"
                           : " "}
                       </span>
-                      <span className="whitespace-pre-wrap break-all">
+                      <span className="min-w-0 whitespace-pre-wrap break-all">
                         {line.text}
                       </span>
                     </div>
@@ -269,14 +316,14 @@ export function ForensicInspector({
             </div>
 
             {tx.status === "ROLLED_BACK" && rollbackInfo && (
-              <div className="rounded-[4px] border border-[#10B981]/30 bg-[#10B981]/8 p-3">
-                <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-[#10B981]">
+              <div className="w-full min-w-0 overflow-x-auto rounded-[4px] border border-[#10B981]/30 bg-[#10B981]/8 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wider text-[#10B981]">
                   <span>LIFO Rollback Restoration</span>
-                  <span>
+                  <span className="break-all">
                     undo: {String(rollbackInfo.undo_tool ?? "compensator")}
                   </span>
                 </div>
-                <div className="mt-2">
+                <div className="mt-2 min-w-0 overflow-x-auto">
                   <CodeBlock
                     code={JSON.stringify(
                       rollbackInfo.undo_result ?? rollbackInfo,
@@ -289,14 +336,14 @@ export function ForensicInspector({
               </div>
             )}
 
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
+            <div className="w-full min-w-0">
+              <div className="mb-1.5 flex min-w-0 items-center justify-between gap-2">
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
                   Request Arguments
                 </span>
                 <CopyButton value={JSON.stringify(tx.request_json, null, 2)} />
               </div>
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <div className="w-full min-w-0 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
                 <CodeBlock
                   code={JSON.stringify(tx.request_json, null, 2)}
                   lang="json"
@@ -305,9 +352,9 @@ export function ForensicInspector({
             </div>
 
             {tx.after_result_json && (
-              <div>
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+              <div className="w-full min-w-0">
+                <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
                       Execution Outcome Payload
                     </span>
@@ -318,9 +365,9 @@ export function ForensicInspector({
                             ? `Redacted types: ${tx.redacted_types.join(", ")}`
                             : "Sensitive values redacted before returning to caller and persisting to SQLite"
                         }
-                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#10B981]/35 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#10B981] tabular-nums"
+                        className="inline-flex max-w-full items-center gap-1 break-all rounded-[4px] border border-[#10B981]/35 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#10B981] tabular-nums"
                       >
-                        <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                        <ShieldCheck className="h-3 w-3 shrink-0" strokeWidth={1.5} />
                         DLP · {tx.redacted_count}{" "}
                         {tx.redacted_count === 1 ? "SECRET" : "SECRETS"} REDACTED
                         {tx.redacted_types && tx.redacted_types.length > 0
@@ -333,7 +380,7 @@ export function ForensicInspector({
                     value={JSON.stringify(tx.after_result_json, null, 2)}
                   />
                 </div>
-                <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="w-full min-w-0 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
                   <CodeBlock
                     code={JSON.stringify(tx.after_result_json, null, 2)}
                     lang="json"
@@ -345,30 +392,30 @@ export function ForensicInspector({
         )}
 
         {tab === "receipt" && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3">
-              <div>
+          <div className="w-full min-w-0 space-y-4">
+            <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3">
+              <div className="min-w-0 flex-1">
                 <div className="text-[12px] font-medium text-[var(--text-primary)]">
                   Client-Side WebCrypto Verification
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  Independently validates SHA-256 chain & Ed25519 signatures.
+                  Independently validates SHA-256 chain &amp; Ed25519 signatures.
                 </div>
               </div>
               <button
                 type="button"
                 onClick={handleVerifyInBrowser}
                 disabled={verifying || allReceipts.length === 0}
-                className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
-                <ShieldCheck className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#10B981]" strokeWidth={1.5} />
                 {verifying ? "Verifying..." : "Verify in Browser"}
               </button>
             </div>
 
             {browserVerify && (
               <div
-                className={`rounded-[4px] border p-3 font-mono text-[11px] ${
+                className={`w-full min-w-0 break-words rounded-[4px] border p-3 font-mono text-[11px] ${
                   browserVerify.report.valid
                     ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
                     : "border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]"
@@ -383,7 +430,7 @@ export function ForensicInspector({
             )}
 
             {receipt ? (
-              <div className="space-y-3">
+              <div className="w-full min-w-0 space-y-3">
                 {[
                   { label: "receipt_id", value: receipt.id },
                   { label: "seq_no", value: String(receipt.seq_no) },
@@ -398,33 +445,33 @@ export function ForensicInspector({
                 ].map((row) => (
                   <div
                     key={row.label}
-                    className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
+                    className="w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <span className="min-w-0 truncate font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                         {row.label}
                       </span>
                       <CopyButton value={row.value} />
                     </div>
-                    <div className="mt-1 break-all font-mono text-[11px] text-[var(--text-primary)] tabular-nums">
+                    <div className="mt-1 min-w-0 break-all font-mono text-[11px] text-[var(--text-primary)] tabular-nums">
                       {row.value}
                     </div>
                   </div>
                 ))}
 
                 {signingMsg && (
-                  <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5">
+                  <div className="w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5">
                     <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                       Signed Canonical Envelope
                     </div>
-                    <div className="mt-1 break-all font-mono text-[11px] text-[var(--text-secondary)]">
+                    <div className="mt-1 min-w-0 break-all font-mono text-[11px] text-[var(--text-secondary)]">
                       {signingMsg}
                     </div>
                   </div>
                 )}
               </div>
             ) : (
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 font-mono text-[12px] text-[var(--text-muted)]">
+              <div className="w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 font-mono text-[12px] text-[var(--text-muted)]">
                 No receipt emitted yet for this transaction.
               </div>
             )}
@@ -432,27 +479,27 @@ export function ForensicInspector({
         )}
 
         {tab === "compensator" && (
-          <div className="space-y-4">
-            <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+          <div className="w-full min-w-0 space-y-4">
+            <div className="w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
               <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                Idempotency & Concurrency Precondition
+                Idempotency &amp; Concurrency Precondition
               </div>
-              <dl className="mt-2 space-y-2 font-mono text-[11px]">
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--text-muted)]">idempotency_key</dt>
-                  <dd className="truncate text-[var(--text-primary)]">
+              <dl className="mt-2 min-w-0 space-y-2 font-mono text-[11px]">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <dt className="shrink-0 text-[var(--text-muted)]">idempotency_key</dt>
+                  <dd className="min-w-0 truncate text-[var(--text-primary)]">
                     {tx.idempotency_key}
                   </dd>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--text-muted)]">resource_key</dt>
-                  <dd className="truncate text-[var(--text-primary)]">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <dt className="shrink-0 text-[var(--text-muted)]">resource_key</dt>
+                  <dd className="min-w-0 truncate text-[var(--text-primary)]">
                     {tx.resource_key ?? "none"}
                   </dd>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--text-muted)]">after_etag</dt>
-                  <dd className="truncate text-[var(--text-primary)]">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <dt className="shrink-0 text-[var(--text-muted)]">after_etag</dt>
+                  <dd className="min-w-0 truncate text-[var(--text-primary)]">
                     {tx.resource_etag
                       ? `${tx.resource_etag.slice(0, 20)}...`
                       : "none"}
@@ -462,8 +509,8 @@ export function ForensicInspector({
             </div>
 
             {tx.compensator_json ? (
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
+              <div className="w-full min-w-0">
+                <div className="mb-1.5 flex min-w-0 items-center justify-between gap-2">
                   <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
                     Paired LIFO Undo Payload
                   </span>
@@ -471,7 +518,7 @@ export function ForensicInspector({
                     value={JSON.stringify(tx.compensator_json, null, 2)}
                   />
                 </div>
-                <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="w-full min-w-0 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
                   <CodeBlock
                     code={JSON.stringify(tx.compensator_json, null, 2)}
                     lang="json"
@@ -479,7 +526,7 @@ export function ForensicInspector({
                 </div>
               </div>
             ) : (
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 font-mono text-[12px] text-[var(--text-muted)]">
+              <div className="w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 font-mono text-[12px] text-[var(--text-muted)]">
                 {tx.lane === "L0"
                   ? "L0 read transactions are side-effect free and require no compensator."
                   : tx.lane === "L2"
@@ -490,13 +537,13 @@ export function ForensicInspector({
               </div>
             )}
 
-            <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3">
+            <div className="w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3">
               <div className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                <Terminal className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                 CLI Equivalent
               </div>
-              <div className="mt-2 flex items-center justify-between gap-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
-                <span className="truncate">
+              <div className="mt-2 flex min-w-0 items-center justify-between gap-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
+                <span className="min-w-0 truncate">
                   recourse rollback {tx.run_id}
                 </span>
                 <CopyButton value={`recourse rollback ${tx.run_id}`} />

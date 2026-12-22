@@ -43,9 +43,18 @@ export function HeroSimulator() {
   const [busy, setBusy] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   const [lifoFlashingSeqs, setLifoFlashingSeqs] = useState<number[]>([]);
+  const [mobilePane, setMobilePane] = useState<"steps" | "diff">("steps");
+  const [statusPill, setStatusPill] = useState<{
+    tone: "emerald" | "amber" | "crimson";
+    text: string;
+  } | null>(null);
   const [phaseNote, setPhaseNote] = useState<string>(
     "1. Simulate Agent Failure → 2. Inspect diff → 3. Execute LIFO Rollback."
   );
+
+  const flashStatus = (tone: "emerald" | "amber" | "crimson", text: string) => {
+    setStatusPill({ tone, text });
+  };
 
   const syncFromEngine = (runId: string) => {
     const sb = engineRef.current!;
@@ -129,6 +138,7 @@ export function HeroSimulator() {
       setPhaseNote(
         "4-step sequence recorded: L0 read → L1 DB tier mutation → L1 ticket → L2 refund staged (L3 drop_table blocked)."
       );
+      flashStatus("amber", "Simulated 4 steps · L2 refund staged");
     } finally {
       setBusy(false);
     }
@@ -151,6 +161,7 @@ export function HeroSimulator() {
       setPhaseNote(
         "RUG_PULL_DETECTED on tickets/create_ticket: quarantined before entering LLM context."
       );
+      flashStatus("crimson", "Rug-pull quarantined before LLM saw tools/list");
     } finally {
       setBusy(false);
     }
@@ -166,6 +177,7 @@ export function HeroSimulator() {
       setRugPullAlert(null);
       setRugPullReceiptSig(null);
       setPhaseNote("Schema lock reset. All pinned tools verified against recourse.lock.");
+      flashStatus("emerald", "Lockfile restored · all schemas verified");
     } finally {
       setBusy(false);
     }
@@ -222,6 +234,7 @@ export function HeroSimulator() {
         setPhaseNote(
           "Halted at seq 2 with CONFLICT: external human edit preserved; ticket at seq 3 unwound."
         );
+        flashStatus("amber", "Halted at CONFLICT · human edit preserved");
         return;
       }
 
@@ -239,6 +252,7 @@ export function HeroSimulator() {
       setPhaseNote(
         "LIFO rollback complete: seq 3 ticket deleted, seq 2 cust_42 restored to tier='pro' ($49.00), seq 4 staged refund aborted."
       );
+      flashStatus("emerald", "Rolled back L1 writes · cust_42 restored");
       setTimeout(() => setLifoFlashingSeqs([]), 700);
     } finally {
       setBusy(false);
@@ -279,14 +293,15 @@ export function HeroSimulator() {
   const customer42 = demoState?.customers.find((c) => c.id === "cust_42");
 
   return (
-    <div className="overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+    <div className="min-w-0 max-w-full overflow-hidden border-y border-[var(--border-strong)] bg-[var(--bg-surface)] md:rounded-[6px] md:border">
       {/* Row 1: Workbench Telemetry Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="font-mono text-[11px] font-medium text-[var(--text-primary)]">
-            LIVE TRANSACTIONAL WORKBENCH
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 md:px-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="font-mono text-[10.5px] font-medium text-[var(--text-primary)] md:text-[11px]">
+            LIVE WORKBENCH
+            <span className="hidden sm:inline"> · TRANSACTIONAL</span>
           </span>
-          <span className="h-3 w-[1px] bg-[var(--border-hairline)]" />
+          <span className="hidden h-3 w-[1px] bg-[var(--border-hairline)] sm:inline-block" />
           {activeTab === "execution" ? (
             detail ? (
               <>
@@ -306,7 +321,7 @@ export function HeroSimulator() {
                 recourse.lock
               </span>
               <span
-                className={`inline-flex items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10.5px] font-medium ${
+                className={`inline-flex items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                   rugPullAlert
                     ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444]"
                     : "border-[#10B981]/30 bg-[#10B981]/10 text-[#10B981]"
@@ -323,14 +338,96 @@ export function HeroSimulator() {
           )}
         </div>
 
-        <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#10B981]">
+        <span className="hidden items-center gap-1 rounded-[4px] border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#10B981] sm:inline-flex">
           <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
           ED25519 SANDBOX READY
         </span>
       </div>
 
-      {/* Row 2: Two-Group Toolbar (Scenario Tabs | Context Actions) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2">
+      {/* Mobile Compact 2-Column Action Grid (<md) */}
+      <div className="space-y-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 md:hidden">
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleSimulateFailure}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-[4px] border border-[var(--focus-ring)] bg-[var(--text-primary)] px-2.5 py-2 text-[12px] font-medium text-[var(--bg-canvas)] ${DISABLED_BTN_CLS}`}
+          >
+            <Play className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+            Simulate
+          </button>
+
+          <button
+            type="button"
+            disabled={rollbackDisabled}
+            onClick={handleExecuteRollback}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-[4px] border border-[#EF4444]/45 bg-[#EF4444]/12 px-2.5 py-2 text-[12px] font-medium text-[#EF4444] ${DISABLED_BTN_CLS}`}
+          >
+            <RotateCcw className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+            Rollback
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleTestRugPull()}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-[4px] border border-[#EF4444]/40 bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11px] font-medium text-[#EF4444] ${DISABLED_BTN_CLS}`}
+          >
+            <ShieldAlert className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+            Rug-Pull
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (activeTab === "rug_pull" && rugPullAlert) {
+                void handleResetRugPull();
+              } else {
+                void handleInjectHumanConflict();
+              }
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-[4px] border px-2.5 py-2 font-mono text-[11px] font-medium ${DISABLED_BTN_CLS} ${
+              humanConflictInjected
+                ? "border-[#F59E0B]/50 bg-[#F59E0B]/15 text-[#F59E0B]"
+                : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+            {activeTab === "rug_pull" && rugPullAlert
+              ? "Reset Lock"
+              : humanConflictInjected
+              ? "Conflict On"
+              : "Conflict"}
+          </button>
+        </div>
+
+        {statusPill && (
+          <div
+            className={`inline-flex w-full items-center gap-1.5 rounded-[4px] border px-2.5 py-1.5 font-mono text-[11px] ${
+              statusPill.tone === "emerald"
+                ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
+                : statusPill.tone === "amber"
+                ? "border-[#F59E0B]/35 bg-[#F59E0B]/10 text-[#F59E0B]"
+                : "border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                statusPill.tone === "emerald"
+                  ? "bg-[#10B981]"
+                  : statusPill.tone === "amber"
+                  ? "bg-[#F59E0B]"
+                  : "bg-[#EF4444]"
+              }`}
+            />
+            <span className="min-w-0 leading-snug">{statusPill.text}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Desktop Row 2: Two-Group Toolbar (Scenario Tabs | Context Actions) */}
+      <div className="hidden flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2 md:flex">
         {/* Left Group: 2 Scenario Tabs */}
         <div
           role="tablist"
@@ -476,19 +573,19 @@ export function HeroSimulator() {
             </div>
 
             <div className="grid grid-cols-1 gap-2 font-mono text-[11px] sm:grid-cols-2">
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
+              <div className="min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
                 <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                   Pinned Hash (recourse.lock)
                 </div>
-                <div className="mt-0.5 truncate text-[#10B981]">
+                <div className="mt-0.5 overflow-x-auto whitespace-nowrap text-[#10B981]">
                   {rugPullAlert.pinned_hash}
                 </div>
               </div>
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
+              <div className="min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
                 <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                   Incoming Poisoned Hash (Blocked)
                 </div>
-                <div className="mt-0.5 truncate text-[#EF4444]">
+                <div className="mt-0.5 overflow-x-auto whitespace-nowrap text-[#EF4444]">
                   {rugPullAlert.incoming_hash}
                 </div>
               </div>
@@ -606,9 +703,49 @@ export function HeroSimulator() {
           </div>
         )
       ) : (
-      <div className="grid grid-cols-1 lg:grid-cols-12">
+      <div className="min-w-0">
+        {/* Mobile 2-Tab Switcher (Execution Steps | Live Diff / Receipt) */}
+        <div
+          role="tablist"
+          aria-label="Workbench view"
+          className="grid grid-cols-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] md:hidden"
+        >
+          {(
+            [
+              { id: "steps", label: "Execution Steps" },
+              { id: "diff", label: "Live Diff / Receipt" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={mobilePane === item.id}
+              onClick={() => setMobilePane(item.id)}
+              className={`relative px-3 py-2.5 font-mono text-[11px] font-medium transition-colors focus:outline-none ${
+                mobilePane === item.id
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                  : "text-[var(--text-muted)]"
+              }`}
+            >
+              {item.label}
+              {mobilePane === item.id && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-[#10B981]"
+                />
+              )}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12">
         {/* Left: 4-Step Waterfall + Live DB Row State */}
-        <div className="border-b border-[var(--border-hairline)] lg:col-span-7 lg:border-r lg:border-b-0">
+        <div
+          className={`min-w-0 border-[var(--border-hairline)] lg:col-span-7 lg:border-r ${
+            mobilePane === "steps" ? "block" : "hidden md:block"
+          } md:border-b lg:border-b-0`}
+        >
           <div className="divide-y divide-[var(--border-hairline)]">
             {visibleTxs.map((tx) => {
               const isSelected = tx.id === selectedTx?.id;
@@ -617,7 +754,10 @@ export function HeroSimulator() {
                 <motion.button
                   key={tx.id}
                   type="button"
-                  onClick={() => setSelectedTxId(tx.id)}
+                  onClick={() => {
+                    setSelectedTxId(tx.id);
+                    setMobilePane("diff");
+                  }}
                   animate={{
                     backgroundColor: isFlashing
                       ? "rgba(239, 68, 68, 0.14)"
@@ -626,10 +766,10 @@ export function HeroSimulator() {
                       : "rgba(0, 0, 0, 0)",
                   }}
                   transition={{ duration: 0.16, ease: MECHANICAL_EASE }}
-                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-elevated)]"
+                  className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-3 text-left transition-colors hover:bg-[var(--bg-elevated)] md:gap-3 md:px-4"
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <div className="flex min-w-0 items-center gap-2 md:gap-2.5">
+                    <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                       0{tx.seq_no}
                     </span>
                     <LaneBadge lane={tx.lane} />
@@ -637,12 +777,12 @@ export function HeroSimulator() {
                       <div className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
                         {tx.tool_name}
                       </div>
-                      <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                      <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)] md:text-[11px]">
                         {tx.resource_key ?? tx.id}
                       </div>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2.5">
+                  <div className="flex shrink-0 items-center gap-2 md:gap-2.5">
                     <span className="hidden font-mono text-[11px] text-[var(--text-muted)] tabular-nums sm:inline">
                       {tx.latency_ms} ms
                     </span>
@@ -654,10 +794,10 @@ export function HeroSimulator() {
           </div>
 
           {/* Live Postgres / CRM State Strip */}
-          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3">
+          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-3 md:px-4">
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-              <div className="flex items-center gap-2">
-                <span className="text-[var(--text-muted)]">LIVE DB ROW:</span>
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-muted)]">LIVE DB:</span>
                 <span className="text-[var(--text-primary)]">
                   cust_42 · tier=
                   <strong
@@ -691,10 +831,14 @@ export function HeroSimulator() {
         </div>
 
         {/* Right: Git-style DB Diff + Ed25519 Signature */}
-        <div className="flex flex-col justify-between bg-[var(--bg-canvas)] p-4 lg:col-span-5">
+        <div
+          className={`min-w-0 flex-col justify-between bg-[var(--bg-canvas)] p-3 md:p-4 lg:col-span-5 ${
+            mobilePane === "diff" ? "flex" : "hidden md:flex"
+          }`}
+        >
           {selectedTx ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
+            <div className="min-w-0 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
                   Step 0{selectedTx.seq_no} Diff ({selectedTx.tool_name})
                 </span>
@@ -711,12 +855,12 @@ export function HeroSimulator() {
                 </div>
               )}
 
-              <div className="select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2 font-mono text-[11px] leading-relaxed tabular-nums">
-                <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
+              <div className="w-full min-w-0 max-w-full select-text overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] pb-2 font-mono text-[11px] leading-relaxed tabular-nums">
+                <div className="truncate border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
                   {selectedTx.resource_key ?? "payload"}
                 </div>
-                <div className="p-2.5 space-y-0.5">
-                  <div className="bg-[#EF4444]/12 px-1.5 text-[#EF4444]">
+                <div className="min-w-0 space-y-0.5 p-2.5">
+                  <div className="break-all bg-[#EF4444]/12 px-1.5 text-[#EF4444]">
                     -{" "}
                     {JSON.stringify(
                       selectedTx.before_snapshot_json?.row ??
@@ -724,7 +868,7 @@ export function HeroSimulator() {
                         selectedTx.request_json
                     )}
                   </div>
-                  <div className="bg-[#10B981]/12 px-1.5 text-[#10B981]">
+                  <div className="break-all bg-[#10B981]/12 px-1.5 text-[#10B981]">
                     +{" "}
                     {JSON.stringify(
                       selectedTx.after_result_json?.row ??
@@ -737,8 +881,8 @@ export function HeroSimulator() {
               </div>
 
               {selectedReceipt && (
-                <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px]">
-                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                <div className="w-full min-w-0 max-w-full overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px]">
+                  <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                     <span>Ed25519 Receipt #{selectedReceipt.seq_no}</span>
                     <span className="text-[#10B981]">SIGNED</span>
                   </div>
@@ -764,6 +908,7 @@ export function HeroSimulator() {
               {initError ?? "Loading ED25519 sandbox state…"}
             </div>
           )}
+        </div>
         </div>
       </div>
       )}

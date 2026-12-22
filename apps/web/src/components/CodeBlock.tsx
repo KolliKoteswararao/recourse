@@ -36,7 +36,7 @@ export function CodeBlock({ code, lang = "json", className = "" }: CodeBlockProp
   if (!html) {
     return (
       <pre
-        className={`select-text overflow-x-auto pb-2 font-mono text-[12px] leading-relaxed text-[var(--text-secondary)] ${className}`}
+        className={`w-full min-w-0 max-w-full select-text overflow-x-auto pb-2 font-mono text-[12px] leading-relaxed text-[var(--text-secondary)] ${className}`}
       >
         <code>{code}</code>
       </pre>
@@ -45,7 +45,7 @@ export function CodeBlock({ code, lang = "json", className = "" }: CodeBlockProp
 
   return (
     <div
-      className={`select-text overflow-x-auto pb-2 font-mono text-[12px] ${className}`}
+      className={`w-full min-w-0 max-w-full select-text overflow-x-auto pb-2 font-mono text-[12px] ${className}`}
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
