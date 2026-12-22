@@ -14,6 +14,9 @@ const GITHUB_URL =
   process.env.NEXT_PUBLIC_GITHUB_URL ??
   "https://github.com/KolliKoteswararao/recourse";
 
+const INSTALL_CMD =
+  "cargo install --git https://github.com/KolliKoteswararao/recourse recourse-proxy";
+
 function InlineCopyButton({ value, label }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -81,7 +84,7 @@ export function LandingView() {
   }, [theme]);
 
   const copyInstall = () => {
-    navigator.clipboard.writeText("cargo install recourse-proxy");
+    navigator.clipboard.writeText(INSTALL_CMD);
     setCopiedInstall(true);
     setTimeout(() => setCopiedInstall(false), 1500);
   };
@@ -192,17 +195,24 @@ export function LandingView() {
               <button
                 type="button"
                 onClick={copyInstall}
-                className="inline-flex items-center gap-2.5 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 font-mono text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                title={INSTALL_CMD}
+                className="inline-flex max-w-full min-w-0 items-center gap-2.5 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 font-mono text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
-                <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                <span>cargo install recourse-proxy</span>
+                <Terminal
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                  strokeWidth={1.5}
+                />
+                <span className="min-w-0 truncate">{INSTALL_CMD}</span>
                 {copiedInstall ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-[#10B981]">
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[#10B981]">
                     <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
                     Copied
                   </span>
                 ) : (
-                  <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+                  <Copy
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                    strokeWidth={1.5}
+                  />
                 )}
               </button>
             </div>
