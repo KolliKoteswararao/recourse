@@ -1,6 +1,7 @@
 # Recourse — ACID Transactions for Autonomous Agents
 
 Recourse is an open-core **Transactional Action & Rollback Proxy** for AI agents. It sits between tool-calling clients (Claude Code, Cursor, LangGraph, custom MCP clients) and real-world MCP servers, REST APIs, and SQL databases, enforcing deterministic execution guarantees across four lanes:
+> **Live Interactive Sandbox:** [recourse-proxy.vercel.app](https://recourse-proxy.vercel.app) *(runs in browser Sandbox Mode — zero install required)*
 
 | Lane | Name | Behavior |
 | :--- | :--- | :--- |
