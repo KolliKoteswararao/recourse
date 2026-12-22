@@ -170,3 +170,29 @@ Recourse protects the LLM discovery boundary (`tools/list`) on both Streamable H
 5. **Admin API & CLI:**
    - REST: `GET /api/v1/lockfile`, `POST /api/v1/lockfile/approve/{alert_id}`, `POST /api/v1/lockfile/reset`, `POST /api/v1/lockfile/verify`, and `POST /api/v1/demo/trigger` (`scenario: "rug_pull"`).
    - CLI: `recourse lock init`, `recourse lock verify` (CI non-zero exit on drift), and `recourse lock diff`.
+
+---
+
+## 9. Phase 7 — Self-Hardening & Runtime MCP Security Architecture
+
+Recourse hardens both its own localhost control plane / web UI and the live MCP execution boundary via `[security]` in `recourse.toml`:
+
+1. **Loopback Binding & Non-Local Bearer Auth (`recourse-proxy`):**
+   - Defaults to `127.0.0.1`. Non-loopback binds (e.g. `--host 0.0.0.0`) refuse to start unless `RECOURSE_ADMIN_TOKEN` (or `--admin-token`) is configured.
+   - Constant-time `Authorization: Bearer <token>` enforcement protects `/mcp` and all `/api/v1/*` routes whenever an admin token is configured.
+   - No shell subprocess wrappers (`sh -c`, `bash -c`, `cmd /C`) and zero credential/header logging to stdout, stderr, SQLite, or receipts.
+
+2. **DNS Rebinding, CSRF, CORS & Body Limits (Axum Middleware):**
+   - Strict `Host` validation allows only `localhost`, `127.0.0.1`, `[::1]`, plus `security.allowed_hosts` / `RECOURSE_ALLOWED_HOSTS` (rejects others with `403 Forbidden`).
+   - Strict `Origin` validation and explicit `CorsLayer` allow only `http://localhost:{3000,4310}`, `http://127.0.0.1:{3000,4310}`, plus `security.allowed_origins` / `RECOURSE_ALLOWED_ORIGINS` (never wildcard `*` with credentials; rejects disallowed origins with `403 Forbidden`).
+   - `DefaultBodyLimit::max(2 * 1024 * 1024)` (2 MB) caps request memory on `/mcp` and `/api/v1/*`.
+
+3. **Website Security Headers & XSS Hygiene (`apps/web`):**
+   - `next.config.ts` emits `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `Strict-Transport-Security`, and a strict `Content-Security-Policy` (`frame-ancestors 'none'`, `base-uri 'self'`, `object-src 'none'`).
+   - `dangerouslySetInnerHTML` is strictly limited to Shiki syntax-highlighted JSON/TOML/SQL code blocks; zero secrets are exposed via `NEXT_PUBLIC_*`.
+
+4. **Runtime MCP Security Guards (`recourse-core`, `recourse-store`, `recourse-proxy`):**
+   - **Pre-Flight Argument Guardrails (`guards.rs`):** Recursively blocks null bytes, `../` / `..\` traversal, sensitive credential paths (`.env`, `.ssh/`, `id_rsa`, `/etc/passwd`, `/etc/shadow` unless allowlisted in `allowed_paths`), non-`http`/`https` schemes, loopback, RFC1918 private IPs, and cloud metadata endpoints (`169.254.0.0/16`, `metadata.google.internal`). Fails closed as `L3 BLOCKED` with JSON-RPC error `-32011` and a signed `Ed25519` receipt.
+   - **Response Secret Scrubber & Payload Cap (`dlp.rs`):** Scans upstream tool outputs in place before returning to the caller and before persisting `after_result_json` to SQLite, redacting AWS keys, GitHub tokens, Stripe/Razorpay live keys, PEM private keys, JWTs, and inline `.env` secret assignments with `[REDACTED:<TYPE>]` placeholders. Enforces `max_response_bytes` (default `65536`) with `[TRUNCATED BY RECOURSE]`. Persists `redacted_count` and `redacted_types_json` on `transactions` (`0003_security_hardening.sql`).
+   - **Dynamic Taint Tracking:** Rules marked `untrusted_source = true` set `runs.tainted = 1`. When `escalate_tainted_writes = true`, subsequent `L1` writes in that run automatically escalate to `L2 STAGED` with reason `"Escalated to L2: run tainted by untrusted external data"`.
+   - **Cross-Server Tool Shadowing Guard (`lockfile.rs`):** Detects duplicate tool names across distinct upstream servers and rejects collisions on `tools/list` (`-32012`) unless `namespace_tools = true` (`server__tool`) is enabled.

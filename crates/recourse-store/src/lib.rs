@@ -35,6 +35,8 @@ pub struct RunRecord {
     pub status: RunStatus,
     pub blast_writes_count: i64,
     pub blast_spend_cents: i64,
+    #[serde(default)]
+    pub tainted: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -55,6 +57,10 @@ pub struct TransactionRecord {
     pub resource_etag: Option<String>,
     pub compensator_json: Option<Value>,
     pub latency_ms: i64,
+    #[serde(default)]
+    pub redacted_count: i64,
+    #[serde(default)]
+    pub redacted_types: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -197,6 +203,8 @@ pub struct FinalizeTx {
     pub resource_etag: Option<String>,
     pub compensator_json: Option<Value>,
     pub latency_ms: i64,
+    pub redacted_count: i64,
+    pub redacted_types: Vec<String>,
     pub increment_writes: i64,
     pub increment_spend_cents: i64,
     pub next_run_status: Option<RunStatus>,
@@ -248,8 +256,8 @@ impl RecourseStore {
         let now_str = now.to_rfc3339();
 
         sqlx::query(
-            "INSERT INTO runs (id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, created_at, updated_at)
-             VALUES (?, ?, ?, 'ACTIVE', 0, 0, ?, ?)",
+            "INSERT INTO runs (id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, tainted, created_at, updated_at)
+             VALUES (?, ?, ?, 'ACTIVE', 0, 0, 0, ?, ?)",
         )
         .bind(&id)
         .bind(agent_id)
@@ -266,6 +274,7 @@ impl RecourseStore {
             status: RunStatus::Active,
             blast_writes_count: 0,
             blast_spend_cents: 0,
+            tainted: false,
             created_at: now,
             updated_at: now,
         })
@@ -285,7 +294,7 @@ impl RecourseStore {
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, created_at, updated_at
+            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, tainted, created_at, updated_at
              FROM runs WHERE id = ?",
         )
         .bind(run_id)
@@ -297,7 +306,7 @@ impl RecourseStore {
 
     pub async fn list_runs(&self, limit: i64) -> Result<Vec<RunRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, created_at, updated_at
+            "SELECT id, agent_id, delegator_id, status, blast_writes_count, blast_spend_cents, tainted, created_at, updated_at
              FROM runs ORDER BY created_at DESC LIMIT ?",
         )
         .bind(limit)
@@ -305,6 +314,19 @@ impl RecourseStore {
         .await?;
 
         rows.into_iter().map(row_to_run).collect()
+    }
+
+    pub async fn mark_run_tainted(&self, run_id: &str) -> Result<(), StoreError> {
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query("UPDATE runs SET tainted = 1, updated_at = ? WHERE id = ?")
+            .bind(&now_str)
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("run `{run_id}`")));
+        }
+        Ok(())
     }
 
     pub async fn update_run_status(
@@ -434,6 +456,8 @@ impl RecourseStore {
             resource_etag: None,
             compensator_json: None,
             latency_ms: 0,
+            redacted_count: 0,
+            redacted_types: Vec::new(),
             created_at: now,
         })
     }
@@ -451,7 +475,7 @@ impl RecourseStore {
         let existing = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
                     before_snapshot_json, after_result_json, resource_key, resource_etag,
-                    compensator_json, latency_ms, created_at
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
              FROM transactions WHERE id = ?",
         )
         .bind(&fin.tx_id)
@@ -471,6 +495,8 @@ impl RecourseStore {
         }
         tx_rec.compensator_json = fin.compensator_json;
         tx_rec.latency_ms = fin.latency_ms;
+        tx_rec.redacted_count = fin.redacted_count;
+        tx_rec.redacted_types = fin.redacted_types;
 
         let before_str = tx_rec
             .before_snapshot_json
@@ -478,11 +504,17 @@ impl RecourseStore {
             .map(canonical_json_string);
         let after_str = tx_rec.after_result_json.as_ref().map(canonical_json_string);
         let comp_str = tx_rec.compensator_json.as_ref().map(canonical_json_string);
+        let redacted_types_str = if tx_rec.redacted_types.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&tx_rec.redacted_types)?)
+        };
 
         sqlx::query(
             "UPDATE transactions
              SET status = ?, before_snapshot_json = ?, after_result_json = ?,
-                 resource_key = ?, resource_etag = ?, compensator_json = ?, latency_ms = ?
+                 resource_key = ?, resource_etag = ?, compensator_json = ?, latency_ms = ?,
+                 redacted_count = ?, redacted_types_json = ?
              WHERE id = ?",
         )
         .bind(tx_rec.status.as_str())
@@ -492,6 +524,8 @@ impl RecourseStore {
         .bind(&tx_rec.resource_etag)
         .bind(&comp_str)
         .bind(tx_rec.latency_ms)
+        .bind(tx_rec.redacted_count)
+        .bind(&redacted_types_str)
         .bind(&tx_rec.id)
         .execute(&mut *db_tx)
         .await?;
@@ -551,7 +585,7 @@ impl RecourseStore {
         let row = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
                     before_snapshot_json, after_result_json, resource_key, resource_etag,
-                    compensator_json, latency_ms, created_at
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
              FROM transactions WHERE id = ?",
         )
         .bind(tx_id)
@@ -590,7 +624,7 @@ impl RecourseStore {
         let row = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
                     before_snapshot_json, after_result_json, resource_key, resource_etag,
-                    compensator_json, latency_ms, created_at
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
              FROM transactions WHERE id = ?",
         )
         .bind(tx_id)
@@ -607,7 +641,7 @@ impl RecourseStore {
         let rows = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
                     before_snapshot_json, after_result_json, resource_key, resource_etag,
-                    compensator_json, latency_ms, created_at
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
              FROM transactions WHERE run_id = ? ORDER BY seq_no ASC",
         )
         .bind(run_id)
@@ -625,7 +659,7 @@ impl RecourseStore {
         let rows = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
                     before_snapshot_json, after_result_json, resource_key, resource_etag,
-                    compensator_json, latency_ms, created_at
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
              FROM transactions
              WHERE run_id = ? AND lane = 'L1' AND status = 'COMMITTED'
              ORDER BY seq_no DESC",
@@ -641,7 +675,7 @@ impl RecourseStore {
         let rows = sqlx::query(
             "SELECT id, run_id, seq_no, idempotency_key, tool_name, lane, status, request_json,
                     before_snapshot_json, after_result_json, resource_key, resource_etag,
-                    compensator_json, latency_ms, created_at
+                    compensator_json, latency_ms, redacted_count, redacted_types_json, created_at
              FROM transactions
              WHERE status = 'STAGED'
              ORDER BY created_at DESC",
@@ -1017,6 +1051,7 @@ fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<RunRecord, StoreError> {
     let status_str: String = row.get("status");
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
+    let tainted_int: i64 = row.get("tainted");
     Ok(RunRecord {
         id: row.get("id"),
         agent_id: row.get("agent_id"),
@@ -1024,6 +1059,7 @@ fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<RunRecord, StoreError> {
         status: RunStatus::parse(&status_str).ok_or(StoreError::InvalidEnum(status_str))?,
         blast_writes_count: row.get("blast_writes_count"),
         blast_spend_cents: row.get("blast_spend_cents"),
+        tainted: tainted_int != 0,
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
     })
@@ -1036,7 +1072,13 @@ fn row_to_tx(row: sqlx::sqlite::SqliteRow) -> Result<TransactionRecord, StoreErr
     let before_str: Option<String> = row.get("before_snapshot_json");
     let after_str: Option<String> = row.get("after_result_json");
     let comp_str: Option<String> = row.get("compensator_json");
+    let redacted_types_str: Option<String> = row.get("redacted_types_json");
     let created_str: String = row.get("created_at");
+
+    let redacted_types: Vec<String> = match redacted_types_str {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s)?,
+        _ => Vec::new(),
+    };
 
     Ok(TransactionRecord {
         id: row.get("id"),
@@ -1053,6 +1095,8 @@ fn row_to_tx(row: sqlx::sqlite::SqliteRow) -> Result<TransactionRecord, StoreErr
         resource_etag: row.get("resource_etag"),
         compensator_json: comp_str.as_deref().map(serde_json::from_str).transpose()?,
         latency_ms: row.get("latency_ms"),
+        redacted_count: row.get("redacted_count"),
+        redacted_types,
         created_at: parse_dt(&created_str)?,
     })
 }
@@ -1160,6 +1204,8 @@ mod tests {
                     resource_etag: Some("etag_after".to_string()),
                     compensator_json: None,
                     latency_ms: 4,
+                    redacted_count: 0,
+                    redacted_types: Vec::new(),
                     increment_writes: 1,
                     increment_spend_cents: 0,
                     next_run_status: Some(RunStatus::Committed),

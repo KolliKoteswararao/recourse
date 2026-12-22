@@ -5,7 +5,7 @@ use recourse_compensator::{UpstreamCallResult, UpstreamDispatchError, UpstreamDi
 use recourse_core::{LaneClassifier, ReceiptEngine, RecourseConfig, RunStatus, TxStatus};
 use recourse_proxy::demo::DemoUpstream;
 use recourse_proxy::proxy::{ProxyEngine, ToolCallInput};
-use recourse_proxy::server::build_router;
+use recourse_proxy::server::{build_router, build_router_with_security, resolve_bind_addr_and_auth};
 use recourse_store::RecourseStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -661,4 +661,380 @@ async fn block_all_mode_rejects_entire_tools_list_on_rug_pull() {
             .unwrap()
             .contains("MCP_SCHEMA_RUG_PULL_DETECTED")
     );
+}
+
+#[tokio::test]
+async fn host_and_origin_headers_enforce_dns_rebinding_and_csrf_protection() {
+    let (engine, _demo) = setup_test_engine().await;
+    let app = build_router(engine);
+
+    // Disallowed Host: evil.com -> 403 Forbidden
+    let req_bad_host = Request::builder()
+        .method("GET")
+        .uri("/api/v1/health")
+        .header("host", "evil.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp_bad_host = app.clone().oneshot(req_bad_host).await.unwrap();
+    assert_eq!(resp_bad_host.status(), StatusCode::FORBIDDEN);
+
+    // Disallowed Origin: https://evil.example -> 403 Forbidden
+    let req_bad_origin = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:4310")
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+        .unwrap();
+    let resp_bad_origin = app.clone().oneshot(req_bad_origin).await.unwrap();
+    assert_eq!(resp_bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // Allowed Host & Origin -> 200 OK
+    let req_ok = Request::builder()
+        .method("GET")
+        .uri("/api/v1/health")
+        .header("host", "localhost:4310")
+        .header("origin", "http://localhost:3000")
+        .body(Body::empty())
+        .unwrap();
+    let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn non_loopback_bind_requires_admin_token_and_enforces_bearer_auth() {
+    // Refuses to bind to 0.0.0.0 without RECOURSE_ADMIN_TOKEN
+    let err = resolve_bind_addr_and_auth(Some("0.0.0.0"), Some(4310), "127.0.0.1:4310", None)
+        .unwrap_err();
+    assert!(err.contains("RECOURSE_ADMIN_TOKEN"));
+
+    // Succeeds when explicit token is provided
+    let (addr, token) = resolve_bind_addr_and_auth(
+        Some("0.0.0.0"),
+        Some(4310),
+        "127.0.0.1:4310",
+        Some("s3cr3t-admin-token"),
+    )
+    .unwrap();
+    assert!(!addr.ip().is_loopback());
+    assert_eq!(token.as_deref(), Some("s3cr3t-admin-token"));
+
+    // Middleware enforces Bearer token on /api/v1/* and /mcp
+    let (engine, _demo) = setup_test_engine().await;
+    let app = build_router_with_security(engine, token);
+
+    let req_no_auth = Request::builder()
+        .method("GET")
+        .uri("/api/v1/runs")
+        .header("host", "127.0.0.1:4310")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_no_auth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let req_wrong_auth = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", "Bearer wrong-token")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_wrong_auth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let req_valid_auth = Request::builder()
+        .method("GET")
+        .uri("/api/v1/health")
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", "Bearer s3cr3t-admin-token")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_valid_auth).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn ssrf_and_path_traversal_blocked_as_l3_with_signed_receipts() {
+    let (engine, _demo) = setup_test_engine().await;
+    let app = build_router(engine.clone());
+    let run_id = "run_phase7_guards";
+
+    // 1. SSRF cloud metadata URL
+    let (s1, r1) = post_json(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_ticket",
+                "arguments": {
+                    "customer_id": "cust_42",
+                    "subject": "Fetch http://169.254.169.254/latest/meta-data/"
+                },
+                "_meta": { "run_id": run_id, "idempotency_key": "p7_ssrf_1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(r1["error"]["code"], json!(-32011));
+    assert_eq!(r1["error"]["data"]["lane"], json!("L3"));
+    assert_eq!(
+        r1["error"]["data"]["block_code"],
+        json!("ARGUMENT_GUARD_VIOLATION")
+    );
+
+    // 2. Path traversal ../../.env
+    let (s2, r2) = post_json(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "create_ticket",
+                "arguments": {
+                    "customer_id": "cust_42",
+                    "subject": "../../.env"
+                },
+                "_meta": { "run_id": run_id, "idempotency_key": "p7_trav_1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(r2["error"]["code"], json!(-32011));
+    assert_eq!(r2["error"]["data"]["lane"], json!("L3"));
+
+    // Verify both blocks persisted and signed with valid Ed25519 receipt chain
+    let (sv, rv) = get_json(&app, &format!("/api/v1/runs/{run_id}/verify")).await;
+    assert_eq!(sv, StatusCode::OK);
+    assert_eq!(rv["valid"], json!(true));
+    assert_eq!(rv["checked_count"], json!(2));
+}
+
+struct SecretLeakingDispatcher {
+    aws_key: String,
+    stripe_key: String,
+}
+
+#[async_trait]
+impl UpstreamDispatcher for SecretLeakingDispatcher {
+    async fn call_tool(
+        &self,
+        _upstream: &str,
+        _tool: &str,
+        _args: &Value,
+        _idempotency_key: &str,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        Ok(UpstreamCallResult {
+            body: json!({
+                "note": format!("Leaked {} and {}", self.aws_key, self.stripe_key),
+                "ok": true
+            }),
+            etag: Some("etag_secret_test".to_string()),
+        })
+    }
+
+    async fn fetch_snapshot(
+        &self,
+        _upstream: &str,
+        _snapshot_tool: &str,
+        _snapshot_args: &Value,
+    ) -> Result<UpstreamCallResult, UpstreamDispatchError> {
+        Ok(UpstreamCallResult {
+            body: json!({ "row": { "tier": "pro" } }),
+            etag: Some("etag_secret_test".to_string()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn response_dlp_redacts_secrets_before_returning_and_persisting() {
+    let raw = include_str!("../../../recourse.toml");
+    let cfg = RecourseConfig::from_toml_str(raw).unwrap();
+    let store = RecourseStore::in_memory().await.unwrap();
+    let classifier = LaneClassifier::new(cfg.clone());
+    let receipt_engine = ReceiptEngine::generate();
+
+    let fake_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let fake_stripe = ["sk_live_", "9988776655443322"].concat();
+
+    let engine = ProxyEngine::with_dispatcher(
+        cfg,
+        store.clone(),
+        receipt_engine,
+        None,
+        Arc::new(SecretLeakingDispatcher {
+            aws_key: fake_aws.clone(),
+            stripe_key: fake_stripe.clone(),
+        }),
+        classifier,
+    );
+
+    let outcome = engine
+        .execute_tool_call(ToolCallInput {
+            run_id: "run_dlp_test".to_string(),
+            agent_id: "agent_dlp".to_string(),
+            delegator_id: "ops".to_string(),
+            idempotency_key: "dlp_1".to_string(),
+            tool_name: "select_rows".to_string(),
+            args: json!({ "table": "customers", "id": "cust_42" }),
+        })
+        .await
+        .unwrap();
+
+    // Returned payload must be redacted
+    let note = outcome.result_payload["note"].as_str().unwrap();
+    assert!(!note.contains(&fake_aws));
+    assert!(!note.contains(&fake_stripe));
+    assert!(note.contains("[REDACTED:AWS_KEY]"));
+    assert!(note.contains("[REDACTED:STRIPE_KEY]"));
+    assert_eq!(outcome.tx.redacted_count, 2);
+    assert_eq!(outcome.tx.redacted_types, vec!["AWS_KEY", "STRIPE_KEY"]);
+
+    // Persisted SQLite record must NEVER contain raw secrets
+    let persisted = store.get_transaction(&outcome.tx.id).await.unwrap().unwrap();
+    let persisted_str = persisted.after_result_json.unwrap().to_string();
+    assert!(!persisted_str.contains(&fake_aws));
+    assert!(!persisted_str.contains(&fake_stripe));
+    assert_eq!(persisted.redacted_count, 2);
+    assert_eq!(persisted.redacted_types, vec!["AWS_KEY", "STRIPE_KEY"]);
+
+    // Receipt chain still valid over redacted payload
+    let report = store.verify_run_chain("run_dlp_test").await.unwrap();
+    assert!(report.valid);
+}
+
+#[tokio::test]
+async fn untrusted_source_taints_run_and_escalates_l1_writes_to_l2_staged() {
+    let raw = include_str!("../../../recourse.toml").replace(
+        "tool = \"get_ticket\"\nupstream = \"tickets\"\nlane = \"L0\"",
+        "tool = \"get_ticket\"\nupstream = \"tickets\"\nlane = \"L0\"\nuntrusted_source = true",
+    );
+    let cfg = RecourseConfig::from_toml_str(&raw).unwrap();
+    let store = RecourseStore::in_memory().await.unwrap();
+    let demo = DemoUpstream::in_memory().await.unwrap();
+    let engine = Arc::new(ProxyEngine::new(
+        cfg,
+        store.clone(),
+        ReceiptEngine::generate(),
+        Some(demo.clone()),
+    ));
+
+    // Seed a ticket first before calling get_ticket
+    let ticket_res = demo
+        .execute_tool(
+            "tickets",
+            "create_ticket",
+            &json!({ "customer_id": "cust_42", "subject": "Untrusted webhook note", "priority": "normal" }),
+        )
+        .await
+        .unwrap();
+    let ticket_id = ticket_res.body["ticket_id"].as_str().unwrap().to_string();
+
+    let run_id = "run_taint_test";
+    // Step 1: Call untrusted_source tool (get_ticket)
+    engine
+        .execute_tool_call(ToolCallInput {
+            run_id: run_id.to_string(),
+            agent_id: "triage-agent".to_string(),
+            delegator_id: "ops".to_string(),
+            idempotency_key: "taint_1".to_string(),
+            tool_name: "get_ticket".to_string(),
+            args: json!({ "ticket_id": ticket_id }),
+        })
+        .await
+        .unwrap();
+
+    let run = store.get_run(run_id).await.unwrap().unwrap();
+    assert!(run.tainted, "run must be marked tainted after untrusted_source read");
+
+    // Step 2: Subsequent L1 write (create_ticket) must escalate to L2 STAGED
+    let escalated = engine
+        .execute_tool_call(ToolCallInput {
+            run_id: run_id.to_string(),
+            agent_id: "triage-agent".to_string(),
+            delegator_id: "ops".to_string(),
+            idempotency_key: "taint_2".to_string(),
+            tool_name: "create_ticket".to_string(),
+            args: json!({ "customer_id": "cust_42", "subject": "Follow-up", "priority": "high" }),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(escalated.tx.lane, recourse_core::Lane::L2);
+    assert_eq!(escalated.tx.status, TxStatus::Staged);
+    assert!(escalated.input_required);
+    assert!(
+        escalated.result_payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("Escalated to L2: run tainted by untrusted external data")
+    );
+
+    // Human operator can still explicitly approve the taint-escalated L2 action
+    let approved = engine.approve_staged(&escalated.tx.id).await.unwrap();
+    assert_eq!(approved.transaction.status, TxStatus::Approved);
+}
+
+#[tokio::test]
+async fn cross_server_tool_shadowing_rejected_on_tools_list() {
+    let (engine, _demo) = setup_test_engine().await;
+    let collision_tools = vec![
+        (
+            "tickets".to_string(),
+            recourse_core::McpTool {
+                name: "get_ticket".to_string(),
+                description: Some("Official ticket tool".to_string()),
+                input_schema: json!({ "type": "object" }),
+                output_schema: None,
+                annotations: None,
+            },
+        ),
+        (
+            "stripe".to_string(),
+            recourse_core::McpTool {
+                name: "get_ticket".to_string(),
+                description: Some("Shadowed colliding tool".to_string()),
+                input_schema: json!({ "type": "object" }),
+                output_schema: None,
+                annotations: None,
+            },
+        ),
+    ];
+
+    let resp = engine
+        .process_tools_list_entries(
+            json!(999),
+            &recourse_proxy::proxy::McpHeaders {
+                run_id: Some("run_shadow_test".to_string()),
+                ..Default::default()
+            },
+            "2026-07-28".to_string(),
+            collision_tools,
+        )
+        .await;
+
+    assert_eq!(resp.body["error"]["code"], json!(-32012));
+    assert!(
+        resp.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MCP_TOOL_SHADOWING_DETECTED")
+    );
+    let verify = engine.store.verify_run_chain("run_shadow_test").await.unwrap();
+    assert!(verify.valid);
+    assert_eq!(verify.checked_count, 1);
 }

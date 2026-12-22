@@ -1,27 +1,32 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod dlp;
 pub mod guard;
+pub mod guards;
 pub mod hash;
 pub mod lockfile;
 pub mod policy;
 pub mod receipt;
 
+pub use dlp::{DEFAULT_MAX_RESPONSE_BYTES, DlpReport, TRUNCATION_MARKER, redact_string, scrub_response_value};
 pub use guard::{ConcurrencyError, ConcurrencyGuard};
+pub use guards::{ArgumentGuardConfig, ArgumentViolation, GuardViolationKind, inspect_tool_arguments};
 pub use hash::{
     canonical_json_string, canonical_sha256_hex, canonicalize_json, extract_json_path,
     render_template, sha256_hex,
 };
 pub use lockfile::{
     DiffToken, DiffTokenKind, FieldDiff, LockVerificationReport, Lockfile, LockfileError,
-    McpTool, SchemaDiff, ToolFingerprint, ToolVerificationItem, ToolVerificationStatus,
-    compute_schema_diff, detect_suspicious_markers, verify_multi_server_tools_list,
+    McpTool, SchemaDiff, ToolFingerprint, ToolShadowingCollision, ToolVerificationItem,
+    ToolVerificationStatus, apply_tool_namespacing, compute_schema_diff,
+    detect_suspicious_markers, detect_tool_shadowing, verify_multi_server_tools_list,
     verify_tools_list, word_diff,
 };
 pub use policy::{
     BlastRadiusConfig, BlockCode, CompensatorConfig, CompensatorSpec, LaneClassifier,
     LaneDecision, LockBlockMode, LockEnforcement, LockfileConfig, PolicyError, ProxyConfig,
-    RecourseConfig, RuleConfig, UpstreamConfig,
+    RecourseConfig, RuleConfig, SecurityConfig, UpstreamConfig,
 };
 pub use receipt::{
     GENESIS_HASH, Receipt, ReceiptEngine, ReceiptError, ReceiptVerificationInput,

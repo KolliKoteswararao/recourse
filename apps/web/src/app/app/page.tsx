@@ -744,6 +744,14 @@ export default function ControlPlanePage() {
                         )}`}
                       />
                       {run.id}
+                      {run.tainted && (
+                        <span
+                          title="Run ingested untrusted external data — subsequent L1 writes automatically escalate to L2 approval."
+                          className="rounded-[3px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1 py-0 font-mono text-[9px] font-semibold tracking-wider text-[#F59E0B]"
+                        >
+                          TAINTED
+                        </span>
+                      )}
                     </span>
                     <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                       {run.blast_writes_count}{" "}
@@ -787,6 +795,15 @@ export default function ControlPlanePage() {
                       {runDetail.run.id}
                     </h1>
                     <StatusBadge status={runDetail.run.status} />
+                    {runDetail.run.tainted && (
+                      <span
+                        title="This run invoked an untrusted_source tool. Subsequent L1 writes are automatically escalated to L2 human approval."
+                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#F59E0B]"
+                      >
+                        <AlertTriangle className="h-3 w-3" strokeWidth={1.5} />
+                        TAINTED
+                      </span>
+                    )}
                     <span
                       className={`inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                         runDetail.verification.valid
@@ -1128,6 +1145,59 @@ export default function ControlPlanePage() {
                     max_identical: {policy.blast_radius.max_identical_calls}
                   </span>
                 </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {[
+                  {
+                    label: "Host / Origin CSRF Guard",
+                    active: true,
+                    detail: "Loopback + strict CORS",
+                  },
+                  {
+                    label: "SSRF & Path Traversal Guard",
+                    active:
+                      (policy.security?.enable_argument_guards ?? true) &&
+                      ((policy.security?.block_ssrf ?? true) ||
+                        (policy.security?.block_path_traversal ?? true)),
+                    detail: "Fail-closed L3 (-32011)",
+                  },
+                  {
+                    label: "Response Secret Scrubber",
+                    active: policy.security?.enable_dlp_redaction ?? true,
+                    detail: `Cap ${Math.round(
+                      (policy.security?.max_response_bytes ?? 65536) / 1024
+                    )} KB`,
+                  },
+                  {
+                    label: "Dynamic Taint Escalation",
+                    active: policy.security?.escalate_tainted_writes ?? true,
+                    detail: "L1 → L2 on untrusted data",
+                  },
+                ].map((guard) => (
+                  <div
+                    key={guard.label}
+                    className="flex items-center justify-between gap-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                        {guard.label}
+                      </div>
+                      <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {guard.detail}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-[4px] border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                        guard.active
+                          ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
+                          : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {guard.active ? "ACTIVE" : "OFF"}
+                    </span>
+                  </div>
+                ))}
               </div>
 
               <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">

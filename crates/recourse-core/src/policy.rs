@@ -22,6 +22,8 @@ pub struct RecourseConfig {
     pub proxy: ProxyConfig,
     #[serde(default)]
     pub lockfile: LockfileConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
     pub blast_radius: BlastRadiusConfig,
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamConfig>,
@@ -29,6 +31,54 @@ pub struct RecourseConfig {
     pub rules: Vec<RuleConfig>,
     #[serde(default)]
     pub compensators: Vec<CompensatorConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityConfig {
+    #[serde(default = "default_true")]
+    pub enable_argument_guards: bool,
+    #[serde(default = "default_true")]
+    pub block_ssrf: bool,
+    #[serde(default = "default_true")]
+    pub block_path_traversal: bool,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enable_dlp_redaction: bool,
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
+    #[serde(default = "default_true")]
+    pub escalate_tainted_writes: bool,
+    #[serde(default)]
+    pub namespace_tools: bool,
+    #[serde(default = "default_true")]
+    pub reject_shadowed_tools: bool,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enable_argument_guards: true,
+            block_ssrf: true,
+            block_path_traversal: true,
+            allowed_paths: Vec::new(),
+            enable_dlp_redaction: true,
+            max_response_bytes: default_max_response_bytes(),
+            escalate_tainted_writes: true,
+            namespace_tools: false,
+            reject_shadowed_tools: true,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+fn default_max_response_bytes() -> usize {
+    crate::dlp::DEFAULT_MAX_RESPONSE_BYTES
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +168,8 @@ pub struct RuleConfig {
     #[serde(default)]
     pub require_fresh_read: bool,
     #[serde(default)]
+    pub untrusted_source: bool,
+    #[serde(default)]
     pub spend_cents_path: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
@@ -155,6 +207,7 @@ pub enum BlockCode {
     BlastRadiusSpendExceeded,
     BlastRadiusIdenticalCallsExceeded,
     UnknownTool,
+    ArgumentGuardViolation,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +273,7 @@ impl RecourseConfig {
         let canonical_policy = json!({
             "version": self.version,
             "lockfile": self.lockfile,
+            "security": self.security,
             "blast_radius": self.blast_radius,
             "upstreams": self.upstreams,
             "rules": self.rules,
@@ -234,6 +288,7 @@ impl RecourseConfig {
             "version": self.version,
             "policy_hash": self.policy_hash(),
             "lockfile": self.lockfile,
+            "security": self.security,
             "blast_radius": self.blast_radius,
             "upstreams": self.upstreams,
             "rules": self.rules,
@@ -281,6 +336,28 @@ impl LaneClassifier {
         current_writes: u64,
         current_spend_cents: u64,
         identical_call_count: u64,
+    ) -> LaneDecision {
+        self.classify_with_taint(
+            tool_name,
+            args,
+            current_writes,
+            current_spend_cents,
+            identical_call_count,
+            false,
+        )
+    }
+
+    /// Classifies a tool invocation into L0-L3 and applies dynamic taint escalation:
+    /// when `run_tainted` is true and `security.escalate_tainted_writes` is enabled,
+    /// any `L1` write is automatically escalated to `L2` staging.
+    pub fn classify_with_taint(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        current_writes: u64,
+        current_spend_cents: u64,
+        identical_call_count: u64,
+        run_tainted: bool,
     ) -> LaneDecision {
         let Some(rule) = self.rule_for(tool_name) else {
             return LaneDecision::BlockL3 {
@@ -351,6 +428,15 @@ impl LaneClassifier {
                             spend_cents,
                             self.config.blast_radius.max_spend_cents_per_run
                         ),
+                    };
+                }
+                if run_tainted && self.config.security.escalate_tainted_writes {
+                    return LaneDecision::StageL2 {
+                        upstream: rule.upstream.clone(),
+                        resource_key,
+                        spend_cents,
+                        reason: "Escalated to L2: run tainted by untrusted external data"
+                            .to_string(),
                     };
                 }
                 LaneDecision::AllowL1 {

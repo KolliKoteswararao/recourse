@@ -32,6 +32,7 @@ export interface RunRecord {
   status: RunStatus;
   blast_writes_count: number;
   blast_spend_cents: number;
+  tainted?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -59,6 +60,8 @@ export interface TransactionRecord {
   resource_etag: string | null;
   compensator_json: CompensatorSpec | null;
   latency_ms: number;
+  redacted_count?: number;
+  redacted_types?: string[];
   created_at: string;
 }
 
@@ -134,14 +137,30 @@ export interface PolicyRule {
   lane: Lane;
   resource_key_template?: string;
   require_fresh_read?: boolean;
+  untrusted_source?: boolean;
   spend_cents_path?: string;
   reason?: string;
   description?: string;
 }
 
+export interface SecurityConfigSummary {
+  enable_argument_guards: boolean;
+  block_ssrf: boolean;
+  block_path_traversal: boolean;
+  allowed_paths: string[];
+  enable_dlp_redaction: boolean;
+  max_response_bytes: number;
+  escalate_tainted_writes: boolean;
+  namespace_tools: boolean;
+  reject_shadowed_tools: boolean;
+  allowed_hosts: string[];
+  allowed_origins: string[];
+}
+
 export interface PolicySummary {
   version: number;
   policy_hash: string;
+  security?: SecurityConfigSummary;
   blast_radius: {
     max_writes_per_run: number;
     max_spend_cents_per_run: number;

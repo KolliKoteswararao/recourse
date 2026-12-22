@@ -5,10 +5,11 @@ use recourse_compensator::{
     UpstreamDispatchError, UpstreamDispatcher,
 };
 use recourse_core::{
-    BlockCode, ConcurrencyError, ConcurrencyGuard, Lane, LaneClassifier, LaneDecision,
-    LockBlockMode, LockEnforcement, LockVerificationReport, Lockfile, LockfileError, McpTool,
-    Receipt, ReceiptEngine, RecourseConfig, RunStatus, ToolFingerprint, ToolVerificationStatus,
-    TxStatus, verify_multi_server_tools_list,
+    ArgumentGuardConfig, BlockCode, ConcurrencyError, ConcurrencyGuard, Lane, LaneClassifier,
+    LaneDecision, LockBlockMode, LockEnforcement, LockVerificationReport, Lockfile, LockfileError,
+    McpTool, Receipt, ReceiptEngine, RecourseConfig, RunStatus, ToolFingerprint,
+    ToolVerificationStatus, TxStatus, apply_tool_namespacing, detect_tool_shadowing,
+    inspect_tool_arguments, scrub_response_value, verify_multi_server_tools_list,
 };
 use recourse_store::{
     AlertStatus, AlertType, FinalizeTx, NewPendingTx, NewSchemaAlert, RecourseStore,
@@ -37,6 +38,8 @@ pub enum ProxyError {
     DemoDisabled,
     #[error("demo upstream error: {0}")]
     Demo(String),
+    #[error("cross-server tool shadowing detected: {0}")]
+    ToolShadowing(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,8 +237,9 @@ impl HttpAndDemoDispatcher {
         })?;
 
         if !status.is_success() {
+            let (scrubbed_payload, _) = scrub_response_value(&payload, true, 4096);
             return Err(UpstreamDispatchError::Rejected(format!(
-                "upstream `{upstream}` HTTP {status}: {payload}"
+                "upstream `{upstream}` HTTP {status}: {scrubbed_payload}"
             )));
         }
 
@@ -684,12 +688,61 @@ impl ProxyEngine {
             .count_identical_calls(&run.id, &input.tool_name, &input.args)
             .await?;
 
-        let decision = self.classifier.classify(
+        // Phase 7: Pre-flight argument guardrails (SSRF + path traversal) before any upstream call.
+        if self.config.security.enable_argument_guards {
+            let guard_cfg = ArgumentGuardConfig {
+                block_ssrf: self.config.security.block_ssrf,
+                block_path_traversal: self.config.security.block_path_traversal,
+                allowed_paths: self.config.security.allowed_paths.clone(),
+            };
+            if let Err(violation) = inspect_tool_arguments(&input.args, &guard_cfg) {
+                let pending = self
+                    .store
+                    .begin_pending_transaction(NewPendingTx {
+                        run_id: run.id.clone(),
+                        idempotency_key: input.idempotency_key.clone(),
+                        tool_name: input.tool_name.clone(),
+                        lane: Lane::L3,
+                        request_json: input.args.clone(),
+                        resource_key: None,
+                    })
+                    .await?;
+                let reason = format!(
+                    "ARGUMENT_GUARD_VIOLATION ({:?}) at {}: {}",
+                    violation.kind, violation.json_path, violation.detail
+                );
+                let outcome = self
+                    .handle_l3_block_with_code(
+                        pending,
+                        None,
+                        BlockCode::ArgumentGuardViolation,
+                        &reason,
+                        -32011,
+                        start,
+                    )
+                    .await?;
+                self.emit_event(
+                    "tx_recorded",
+                    &outcome.run_id,
+                    Some(&outcome.tx.id),
+                    json!({
+                        "seq_no": outcome.tx.seq_no,
+                        "tool_name": outcome.tx.tool_name,
+                        "lane": outcome.tx.lane.as_str(),
+                        "status": outcome.tx.status.as_str(),
+                    }),
+                );
+                return Ok(outcome);
+            }
+        }
+
+        let decision = self.classifier.classify_with_taint(
             &input.tool_name,
             &input.args,
             run.blast_writes_count.max(0) as u64,
             run.blast_spend_cents.max(0) as u64,
             identical_calls,
+            run.tainted,
         );
 
         let (lane, resource_key) = match &decision {
@@ -807,6 +860,28 @@ impl ProxyEngine {
                         .record_read_snapshot(&pending.run_id, rk, &etag)
                         .await?;
                 }
+                let sec = &self.config.security;
+                let (scrubbed_body, dlp) = scrub_response_value(
+                    &res.body,
+                    sec.enable_dlp_redaction,
+                    sec.max_response_bytes,
+                );
+                let is_untrusted = self
+                    .classifier
+                    .rule_for(&pending.tool_name)
+                    .is_some_and(|r| r.untrusted_source);
+                if is_untrusted {
+                    self.store.mark_run_tainted(&pending.run_id).await?;
+                    self.emit_event(
+                        "run_tainted",
+                        &pending.run_id,
+                        Some(&pending.id),
+                        json!({
+                            "tool_name": pending.tool_name,
+                            "reason": "untrusted_source",
+                        }),
+                    );
+                }
                 let latency_ms = start.elapsed().as_millis() as i64;
                 let (tx, rcpt) = self
                     .store
@@ -815,11 +890,13 @@ impl ProxyEngine {
                             tx_id: pending.id,
                             status: TxStatus::Committed,
                             before_snapshot_json: None,
-                            after_result_json: Some(res.body.clone()),
+                            after_result_json: Some(scrubbed_body.clone()),
                             resource_key,
                             resource_etag: Some(etag),
                             compensator_json: None,
                             latency_ms,
+                            redacted_count: dlp.redacted_count as i64,
+                            redacted_types: dlp.redacted_types,
                             increment_writes: 0,
                             increment_spend_cents: 0,
                             next_run_status: None,
@@ -833,7 +910,7 @@ impl ProxyEngine {
                     tx,
                     receipt_id: rcpt.id,
                     receipt_signature: rcpt.signature_ed25519,
-                    result_payload: res.body,
+                    result_payload: scrubbed_body,
                     is_error: false,
                     rpc_error_code: None,
                     rpc_error_message: None,
@@ -855,6 +932,8 @@ impl ProxyEngine {
                             resource_etag: None,
                             compensator_json: None,
                             latency_ms,
+                            redacted_count: 0,
+                            redacted_types: Vec::new(),
                             increment_writes: 0,
                             increment_spend_cents: 0,
                             next_run_status: None,
@@ -942,6 +1021,8 @@ impl ProxyEngine {
                                     resource_etag: Some(live_etag),
                                     compensator_json: None,
                                     latency_ms,
+                                    redacted_count: 0,
+                                    redacted_types: Vec::new(),
                                     increment_writes: 0,
                                     increment_spend_cents: 0,
                                     next_run_status: Some(RunStatus::Conflict),
@@ -1004,6 +1085,29 @@ impl ProxyEngine {
                     serde_json::to_value(spec).unwrap_or(Value::Null)
                 });
 
+                let sec = &self.config.security;
+                let (scrubbed_body, dlp) = scrub_response_value(
+                    &res.body,
+                    sec.enable_dlp_redaction,
+                    sec.max_response_bytes,
+                );
+                let is_untrusted = self
+                    .classifier
+                    .rule_for(&pending.tool_name)
+                    .is_some_and(|r| r.untrusted_source);
+                if is_untrusted {
+                    self.store.mark_run_tainted(&pending.run_id).await?;
+                    self.emit_event(
+                        "run_tainted",
+                        &pending.run_id,
+                        Some(&pending.id),
+                        json!({
+                            "tool_name": pending.tool_name,
+                            "reason": "untrusted_source",
+                        }),
+                    );
+                }
+
                 let latency_ms = start.elapsed().as_millis() as i64;
                 let (tx, rcpt) = self
                     .store
@@ -1012,11 +1116,13 @@ impl ProxyEngine {
                             tx_id: pending.id,
                             status: TxStatus::Committed,
                             before_snapshot_json: before_snapshot,
-                            after_result_json: Some(res.body.clone()),
+                            after_result_json: Some(scrubbed_body.clone()),
                             resource_key,
                             resource_etag: Some(after_etag),
                             compensator_json: comp_json,
                             latency_ms,
+                            redacted_count: dlp.redacted_count as i64,
+                            redacted_types: dlp.redacted_types,
                             increment_writes: 1,
                             increment_spend_cents: spend_cents as i64,
                             next_run_status: None,
@@ -1031,7 +1137,7 @@ impl ProxyEngine {
                     tx,
                     receipt_id: rcpt.id,
                     receipt_signature: rcpt.signature_ed25519,
-                    result_payload: res.body,
+                    result_payload: scrubbed_body,
                     is_error: false,
                     rpc_error_code: None,
                     rpc_error_message: None,
@@ -1058,6 +1164,8 @@ impl ProxyEngine {
                             resource_etag: None,
                             compensator_json: None,
                             latency_ms,
+                            redacted_count: 0,
+                            redacted_types: Vec::new(),
                             increment_writes: 1,
                             increment_spend_cents: 0,
                             next_run_status: Some(RunStatus::Failed),
@@ -1093,6 +1201,8 @@ impl ProxyEngine {
                             resource_etag: None,
                             compensator_json: None,
                             latency_ms,
+                            redacted_count: 0,
+                            redacted_types: Vec::new(),
                             increment_writes: 0,
                             increment_spend_cents: 0,
                             next_run_status: Some(RunStatus::Failed),
@@ -1153,6 +1263,8 @@ impl ProxyEngine {
                     resource_etag: None,
                     compensator_json: None,
                     latency_ms,
+                    redacted_count: 0,
+                    redacted_types: Vec::new(),
                     increment_writes: 0,
                     increment_spend_cents: 0,
                     next_run_status: Some(RunStatus::Staged),
@@ -1194,6 +1306,19 @@ impl ProxyEngine {
         reason: &str,
         start: Instant,
     ) -> Result<ToolExecutionOutcome, ProxyError> {
+        self.handle_l3_block_with_code(pending, resource_key, code, reason, -32003, start)
+            .await
+    }
+
+    async fn handle_l3_block_with_code(
+        &self,
+        pending: TransactionRecord,
+        resource_key: Option<String>,
+        code: BlockCode,
+        reason: &str,
+        rpc_code: i64,
+        start: Instant,
+    ) -> Result<ToolExecutionOutcome, ProxyError> {
         let latency_ms = start.elapsed().as_millis() as i64;
         let block_payload = json!({
             "blocked": true,
@@ -1216,6 +1341,8 @@ impl ProxyEngine {
                     resource_etag: None,
                     compensator_json: None,
                     latency_ms,
+                    redacted_count: 0,
+                    redacted_types: Vec::new(),
                     increment_writes: 0,
                     increment_spend_cents: 0,
                     next_run_status: None,
@@ -1243,7 +1370,7 @@ impl ProxyEngine {
             receipt_signature: rcpt.signature_ed25519,
             result_payload: block_payload,
             is_error: true,
-            rpc_error_code: Some(-32003),
+            rpc_error_code: Some(rpc_code),
             rpc_error_message: Some(reason.to_string()),
             input_required: false,
         })
@@ -1572,7 +1699,62 @@ impl ProxyEngine {
         negotiated_version: String,
     ) -> McpHttpResponse {
         let raw_tools = self.fetch_all_upstream_tools().await;
-        let (policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        self.process_tools_list_entries(id, headers, negotiated_version, raw_tools)
+            .await
+    }
+
+    pub async fn process_tools_list_entries(
+        &self,
+        id: Value,
+        headers: &McpHeaders,
+        negotiated_version: String,
+        raw_tools: Vec<(String, McpTool)>,
+    ) -> McpHttpResponse {
+        let (mut policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        if self.config.security.namespace_tools {
+            policy_allowed = apply_tool_namespacing(&policy_allowed);
+        } else if self.config.security.reject_shadowed_tools {
+            let collisions = detect_tool_shadowing(&policy_allowed);
+            if !collisions.is_empty() {
+                let security_run_id = headers
+                    .run_id
+                    .clone()
+                    .unwrap_or_else(|| "run_schema_lock".to_string());
+                let details = collisions
+                    .iter()
+                    .map(|c| format!("{} (servers: {})", c.tool_name, c.servers.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let _ = self
+                    .record_schema_block_receipt(
+                        &security_run_id,
+                        "multi-server",
+                        &collisions[0].tool_name,
+                        AlertType::Unpinned,
+                        None,
+                        "shadowing-collision",
+                        &json!({ "collisions": collisions }),
+                    )
+                    .await;
+                return McpHttpResponse {
+                    status_code: 200,
+                    protocol_version: negotiated_version,
+                    mcp_method: Some("tools/list".to_string()),
+                    mcp_name: None,
+                    body: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32012,
+                            "message": format!(
+                                "MCP_TOOL_SHADOWING_DETECTED: duplicate tool names across servers: {details}. Enable security.namespace_tools = true to isolate."
+                            ),
+                            "data": { "collisions": collisions }
+                        }
+                    }),
+                };
+            }
+        }
         let stripped_count = stripped_l3.len();
         if stripped_count > 0 {
             info!(
@@ -1836,6 +2018,8 @@ impl ProxyEngine {
                     resource_etag: Some(incoming_hash.to_string()),
                     compensator_json: None,
                     latency_ms: 1,
+                    redacted_count: 0,
+                    redacted_types: Vec::new(),
                     increment_writes: 0,
                     increment_spend_cents: 0,
                     next_run_status: Some(RunStatus::Active),
@@ -1851,7 +2035,20 @@ impl ProxyEngine {
     /// Pins all currently allowed (non-L3) upstream tools into `recourse.lock`.
     pub async fn init_lockfile(&self, approved_by: &str) -> Result<Lockfile, ProxyError> {
         let raw_tools = self.fetch_all_upstream_tools().await;
-        let (policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        let (mut policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        if self.config.security.namespace_tools {
+            policy_allowed = apply_tool_namespacing(&policy_allowed);
+        } else if self.config.security.reject_shadowed_tools {
+            let collisions = detect_tool_shadowing(&policy_allowed);
+            if !collisions.is_empty() {
+                let details = collisions
+                    .iter()
+                    .map(|c| format!("{} ({})", c.tool_name, c.servers.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ProxyError::ToolShadowing(details));
+            }
+        }
         *self.last_stripped_l3.write().await = stripped_l3;
 
         let new_lock = Lockfile::from_tools(&policy_allowed, approved_by);
@@ -1869,7 +2066,10 @@ impl ProxyEngine {
     /// Checks live upstream `tools/list` output against the current `recourse.lock`.
     pub async fn verify_lockfile_live(&self) -> Result<LockVerificationReport, ProxyError> {
         let raw_tools = self.fetch_all_upstream_tools().await;
-        let (policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        let (mut policy_allowed, stripped_l3) = self.filter_l3_tools(raw_tools);
+        if self.config.security.namespace_tools {
+            policy_allowed = apply_tool_namespacing(&policy_allowed);
+        }
         *self.last_stripped_l3.write().await = stripped_l3;
         let lockfile = self.lockfile.read().await;
         Ok(verify_multi_server_tools_list(&lockfile, &policy_allowed))

@@ -1,6 +1,7 @@
 use crate::proxy::{DemoScenario, McpHeaders, ProxyEngine, ProxyError};
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
@@ -11,18 +12,163 @@ use recourse_core::ReceiptEngine;
 use recourse_store::StoreError;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MB
+
+const DEFAULT_ALLOWED_ORIGINS: &[&str] = &[
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:4310",
+    "http://127.0.0.1:4310",
+];
+
+#[derive(Clone)]
+pub struct SecurityPolicyState {
+    pub allowed_hosts: HashSet<String>,
+    pub allowed_origins: HashSet<String>,
+    pub admin_token: Option<String>,
+}
+
+impl SecurityPolicyState {
+    pub fn from_config_and_env(engine: &ProxyEngine, admin_token: Option<String>) -> Self {
+        let mut allowed_hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        for h in &engine.config.security.allowed_hosts {
+            if let Some(norm) = normalize_host(h) {
+                allowed_hosts.insert(norm);
+            }
+        }
+        if let Ok(env_hosts) = std::env::var("RECOURSE_ALLOWED_HOSTS") {
+            for h in env_hosts.split(',') {
+                if let Some(norm) = normalize_host(h) {
+                    allowed_hosts.insert(norm);
+                }
+            }
+        }
+
+        let mut allowed_origins: HashSet<String> = DEFAULT_ALLOWED_ORIGINS
+            .iter()
+            .map(|o| o.to_lowercase())
+            .collect();
+        for o in &engine.config.security.allowed_origins {
+            let trimmed = o.trim().trim_end_matches('/').to_lowercase();
+            if !trimmed.is_empty() {
+                allowed_origins.insert(trimmed);
+            }
+        }
+        if let Ok(env_origins) = std::env::var("RECOURSE_ALLOWED_ORIGINS") {
+            for o in env_origins.split(',') {
+                let trimmed = o.trim().trim_end_matches('/').to_lowercase();
+                if !trimmed.is_empty() {
+                    allowed_origins.insert(trimmed);
+                }
+            }
+        }
+
+        let token = admin_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                std::env::var("RECOURSE_ADMIN_TOKEN")
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            });
+
+        Self {
+            allowed_hosts,
+            allowed_origins,
+            admin_token: token,
+        }
+    }
+}
+
+/// Validates the bind address and enforces non-loopback authentication policy.
+/// Refuses to bind to non-loopback hosts (such as `0.0.0.0`) unless an explicit
+/// `RECOURSE_ADMIN_TOKEN` (or `--admin-token`) is configured.
+pub fn resolve_bind_addr_and_auth(
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+    config_listen_addr: &str,
+    admin_token: Option<&str>,
+) -> Result<(SocketAddr, Option<String>), String> {
+    let default_addr: SocketAddr = config_listen_addr
+        .parse()
+        .map_err(|e| format!("invalid proxy.listen_addr `{config_listen_addr}`: {e}"))?;
+
+    let ip: IpAddr = match host_override {
+        Some(h) if !h.trim().is_empty() => h
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|e| format!("invalid --host IP address `{h}`: {e}"))?,
+        _ => default_addr.ip(),
+    };
+    let port = port_override.unwrap_or_else(|| default_addr.port());
+    let addr = SocketAddr::new(ip, port);
+
+    let normalized_token = admin_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    if !addr.ip().is_loopback() && normalized_token.is_none() {
+        return Err(format!(
+            "refusing to bind to non-loopback address `{addr}` without RECOURSE_ADMIN_TOKEN (or --admin-token) configured"
+        ));
+    }
+
+    Ok((addr, normalized_token))
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<ProxyEngine>,
+    pub security: Arc<SecurityPolicyState>,
 }
 
 pub fn build_router(engine: Arc<ProxyEngine>) -> Router {
-    let state = AppState { engine };
+    build_router_with_security(engine, None)
+}
+
+pub fn build_router_with_security(
+    engine: Arc<ProxyEngine>,
+    admin_token: Option<String>,
+) -> Router {
+    let security = Arc::new(SecurityPolicyState::from_config_and_env(
+        &engine,
+        admin_token,
+    ));
+    let cors_origins: Vec<HeaderValue> = security
+        .allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(cors_origins))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("mcp-method"),
+            HeaderName::from_static("mcp-name"),
+            HeaderName::from_static("x-recourse-run-id"),
+            HeaderName::from_static("x-recourse-agent-id"),
+            HeaderName::from_static("x-recourse-delegator-id"),
+            HeaderName::from_static("idempotency-key"),
+        ]);
+
+    let state = AppState {
+        engine,
+        security: security.clone(),
+    };
     Router::new()
         .route("/mcp", post(mcp_endpoint))
         .route("/demo-upstream/{service}", post(demo_upstream_endpoint))
@@ -53,8 +199,98 @@ pub fn build_router(engine: Arc<ProxyEngine>) -> Router {
         .route("/api/v1/lockfile/reset", post(lockfile_reset_endpoint))
         .route("/api/v1/lockfile/verify", post(lockfile_verify_endpoint))
         .route("/api/v1/events", get(events_sse_endpoint))
-        .layer(CorsLayer::permissive())
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_guard_middleware,
+        ))
         .with_state(state)
+}
+
+async fn security_guard_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    let headers = req.headers();
+
+    // 1. DNS Rebinding Protection: strict Host header validation on every request.
+    if let Some(host_hdr) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        match normalize_host(host_hdr) {
+            Some(host) if state.security.allowed_hosts.contains(&host) => {}
+            _ => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "forbidden: disallowed Host header (DNS rebinding protection)" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // 2. CSRF Protection: strict Origin header validation whenever an Origin header is present.
+    if let Some(origin_hdr) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let normalized_origin = origin_hdr.trim().trim_end_matches('/').to_lowercase();
+        if !state.security.allowed_origins.contains(&normalized_origin) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden: disallowed Origin header (CSRF protection)" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 3. Non-loopback / admin token Bearer enforcement on /mcp and /api/v1/* (preflight OPTIONS exempt).
+    if req.method() != Method::OPTIONS
+        && (path == "/mcp" || path.starts_with("/api/v1/"))
+        && let Some(expected_token) = &state.security.admin_token
+    {
+        let auth_ok = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.strip_prefix("Bearer "))
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected_token.as_bytes()));
+
+        if !auth_ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized: valid Bearer RECOURSE_ADMIN_TOKEN required" })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+fn normalize_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        let close = trimmed.find(']')?;
+        return Some(trimmed[1..close].to_lowercase());
+    }
+    let host = match trimmed.split_once(':') {
+        Some((h, _)) => h,
+        None => trimmed,
+    };
+    let clean = host.trim_end_matches('.').to_lowercase();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn mcp_endpoint(

@@ -39,6 +39,19 @@ enforcement = "strict"
 block_mode = "quarantine_tool"
 strip_l3_from_discovery = true
 
+[security]
+enable_argument_guards = true
+block_ssrf = true
+block_path_traversal = true
+allowed_paths = []
+enable_dlp_redaction = true
+max_response_bytes = 65536
+escalate_tainted_writes = true
+namespace_tools = false
+reject_shadowed_tools = true
+allowed_hosts = []
+allowed_origins = []
+
 [blast_radius]
 max_writes_per_run = 10
 max_spend_cents_per_run = 50000 # $500.00 hard cap per run
@@ -122,6 +135,19 @@ export const DEFAULT_POLICY_SUMMARY: PolicySummary = {
   version: 1,
   policy_hash:
     "8f4c1a7e29d04b6a3c5f98e12b7d40a6c3e189f04d2a6b7c8e910f2a3b4c5d6e",
+  security: {
+    enable_argument_guards: true,
+    block_ssrf: true,
+    block_path_traversal: true,
+    allowed_paths: [],
+    enable_dlp_redaction: true,
+    max_response_bytes: 65536,
+    escalate_tainted_writes: true,
+    namespace_tools: false,
+    reject_shadowed_tools: true,
+    allowed_hosts: [],
+    allowed_origins: [],
+  },
   blast_radius: {
     max_writes_per_run: 10,
     max_spend_cents_per_run: 50000,

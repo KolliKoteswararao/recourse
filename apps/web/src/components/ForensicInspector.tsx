@@ -306,10 +306,29 @@ export function ForensicInspector({
 
             {tx.after_result_json && (
               <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
-                    Execution Outcome Payload
-                  </span>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
+                      Execution Outcome Payload
+                    </span>
+                    {(tx.redacted_count ?? 0) > 0 && (
+                      <span
+                        title={
+                          tx.redacted_types && tx.redacted_types.length > 0
+                            ? `Redacted types: ${tx.redacted_types.join(", ")}`
+                            : "Sensitive values redacted before returning to caller and persisting to SQLite"
+                        }
+                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#10B981]/35 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#10B981] tabular-nums"
+                      >
+                        <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                        DLP · {tx.redacted_count}{" "}
+                        {tx.redacted_count === 1 ? "SECRET" : "SECRETS"} REDACTED
+                        {tx.redacted_types && tx.redacted_types.length > 0
+                          ? ` (${tx.redacted_types.join(", ")})`
+                          : ""}
+                      </span>
+                    )}
+                  </div>
                   <CopyButton
                     value={JSON.stringify(tx.after_result_json, null, 2)}
                   />

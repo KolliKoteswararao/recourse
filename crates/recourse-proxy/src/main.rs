@@ -2,10 +2,11 @@ use clap::{Parser, Subcommand};
 use recourse_core::RecourseConfig;
 use recourse_proxy::demo::DemoUpstream;
 use recourse_proxy::proxy::ProxyEngine;
-use recourse_proxy::server::{build_router, load_or_generate_receipt_engine};
+use recourse_proxy::server::{
+    build_router_with_security, load_or_generate_receipt_engine, resolve_bind_addr_and_auth,
+};
 use recourse_proxy::stdio::run_stdio_loop;
 use recourse_store::RecourseStore;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
@@ -29,7 +30,11 @@ enum Commands {
         #[arg(long, default_value = "recourse.toml")]
         config: PathBuf,
         #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
         port: Option<u16>,
+        #[arg(long, env = "RECOURSE_ADMIN_TOKEN")]
+        admin_token: Option<String>,
         #[arg(long, default_value_t = false)]
         with_demo_upstream: bool,
         #[arg(long, default_value_t = false)]
@@ -131,7 +136,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Proxy {
             config,
+            host,
             port,
+            admin_token,
             with_demo_upstream,
             stdio,
         } => {
@@ -153,13 +160,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            let addr: SocketAddr = if let Some(p) = port {
-                SocketAddr::from(([127, 0, 0, 1], p))
-            } else {
-                cfg.proxy.listen_addr.parse()?
-            };
+            let (addr, effective_token) = resolve_bind_addr_and_auth(
+                host.as_deref(),
+                port,
+                &cfg.proxy.listen_addr,
+                admin_token.as_deref(),
+            )?;
 
-            let router = build_router(engine);
+            let router = build_router_with_security(engine, effective_token);
             let listener = tokio::net::TcpListener::bind(addr).await?;
             info!(%addr, with_demo_upstream, "Recourse HTTP MCP proxy & Control Plane API listening");
             axum::serve(listener, router).await?;

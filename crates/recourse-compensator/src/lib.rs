@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use recourse_core::{
     CompensatorSpec, ConcurrencyError, ConcurrencyGuard, Lane, LaneClassifier, LaneDecision,
-    Receipt, ReceiptEngine, RunStatus, TxStatus, extract_json_path,
+    Receipt, ReceiptEngine, RunStatus, TxStatus, extract_json_path, scrub_response_value,
 };
 use recourse_store::{RecourseStore, StoreError, TransactionRecord};
 use serde::{Deserialize, Serialize};
@@ -443,12 +443,13 @@ impl CompensatorEngine {
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("run `{}`", tx.run_id)))?;
 
-        let decision = self.classifier.classify(
+        let decision = self.classifier.classify_with_taint(
             &tx.tool_name,
             &tx.request_json,
             run.blast_writes_count.max(0) as u64,
             run.blast_spend_cents.max(0) as u64,
             0,
+            run.tainted,
         );
 
         let (upstream, spend_cents) = match decision {
@@ -472,12 +473,18 @@ impl CompensatorEngine {
                     .etag
                     .clone()
                     .unwrap_or_else(|| ConcurrencyGuard::compute_etag(&res.body));
+                let sec = &self.classifier.config().security;
+                let (scrubbed_body, _dlp) = scrub_response_value(
+                    &res.body,
+                    sec.enable_dlp_redaction,
+                    sec.max_response_bytes,
+                );
                 let (updated_tx, receipt) = self
                     .store
                     .transition_transaction_and_sign(
                         &tx.id,
                         TxStatus::Approved,
-                        Some(res.body),
+                        Some(scrubbed_body),
                         Some(etag),
                         self.policy_hash(),
                         &self.receipt_engine,

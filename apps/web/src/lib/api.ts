@@ -162,6 +162,7 @@ export function subscribeProxyEvents(onEvent: () => void): () => void {
   es.addEventListener("tx_blocked", handler);
   es.addEventListener("tx_resolved", handler);
   es.addEventListener("rollback_completed", handler);
+  es.addEventListener("run_tainted", handler);
   es.addEventListener("schema_alert", handler);
   es.addEventListener("schema_lock_updated", handler);
   return () => {
